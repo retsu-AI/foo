@@ -696,6 +696,177 @@ class Production(unittest.TestCase):
                 if os.name != "nt":
                     self.assertTrue(peer.device.mode_restored())
 
+    def test_tui_model_switch_persists_favorites_and_survives_resume(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        user = self.directory / "user config"
+        self.config(session={"directory": str(journal)}, provider={"models": {"fixture": {}, "second": {"name": "Second"}}})
+        env = {**self.env, "FOO_CONFIG_DIR": str(user)}
+
+        def tui(*flags):
+            peer = TerminalPeer(self.argv("tui", *flags), 100, 14, env, cwd=self.directory)
+            self.addCleanup(peer.close)
+            return peer
+
+        peer = tui()
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/model\r")
+        peer.expect("local/second", start=start)
+        peer.expect("current", start=start)
+        peer.send(b"\x1b[B\x06")
+        peer.expect("> * local/second", start=start)
+        start = peer.mark()
+        peer.send("\r")
+        peer.expect("model: local/second", start=start)
+        start = peer.mark()
+        peer.send("first\r")
+        peer.expect("Completed  local/second", start=start)
+        self.assertEqual(self.provider_requests()[-1]["model"], "second")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual(json.loads((user / "favorites.json").read_text(encoding="utf-8")), {"version": 1, "models": ["local/second"]})
+        records = [json.loads(row)["payload"]["record"] for row in (journal / "journal.jsonl").read_text().splitlines()]
+        self.assertIn({"model": {"provider": "local", "id": "second"}}, records)
+
+        peer = tui("--resume")
+        peer.expect("Ready  local/second")
+        start = peer.mark()
+        peer.send("/model\r")
+        peer.expect("> * local/second", start=start)
+        peer.expect("current", start=start)
+        peer.send(b"\x1b")
+        start = peer.mark()
+        peer.send("again\r")
+        peer.expect("Completed  local/second", start=start)
+        request = self.provider_requests()[-1]
+        self.assertEqual(request["model"], "second")
+        self.assertEqual([entry["role"] for entry in request["messages"]], ["user", "assistant", "user"])
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+        # A resume with --model records the override, so the next plain resume keeps it.
+        peer = tui("--resume", "--model", "local/fixture")
+        peer.expect("Ready  local/fixture")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        records = [json.loads(row)["payload"]["record"] for row in (journal / "journal.jsonl").read_text().splitlines()]
+        self.assertEqual([record for record in records if "model" in record][-1], {"model": {"provider": "local", "id": "fixture"}})
+        peer = tui("--resume")
+        peer.expect("Ready  local/fixture")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+        # An unreadable favorites file never keeps the TUI from starting; Ctrl+F names it.
+        (user / "favorites.json").unlink()
+        (user / "favorites.json").mkdir()
+        peer = tui("--resume")
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/model\r")
+        peer.expect("current", start=start)
+        peer.send(b"\x06")
+        # The path is long, so the notice wraps across status rows.
+        peer.expect_visible(f"favorites file is unreadable: {user / 'favorites.json'}")
+        peer.send(b"\x1b")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertTrue((user / "favorites.json").is_dir())
+
+    def test_tui_mcp_peers_outlive_the_model_switch(self):
+        """An MCP peer opened under one model keeps serving after the next switch and at quit.
+
+        The peer borrows its server id, URL and headers from the configuration; a switch must not
+        free what the cached peer still reads.
+        """
+        server = {"id": "web", "revision": MODERN, "transport": {"http": {
+            "url": self.origin + "/modern", "headers": [{"name": "X-Fixture", "value": "fixture-mcp-header"}],
+        }}}
+        self.config(mcp_servers=[server], enabled_tools=["mcp_web_lookup"], permissions="allow",
+                    provider={"models": {"fixture": {}, "second": {}, "third": {}}})
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+
+        def switch(model):
+            start = peer.mark()
+            peer.send(f"/model local/{model}\r")
+            peer.expect(f"model: local/{model}", start=start)
+
+        def prompt(text, model):
+            start = peer.mark()
+            peer.send(text + "\r")
+            peer.expect(f"Completed  local/{model}", start=start)
+            self.assertEqual(self.provider_requests()[-1]["model"], model)
+            return start
+
+        switch("second")
+        start = prompt("call mcp_web_lookup", "second")
+        peer.expect("loopback tool result", start=start)
+        switch("third")
+        # The fixture provider reuses one tool-call id, so this run lists the registry without calling.
+        prompt("hello", "third")
+        self.assertEqual([item["function"]["name"] for item in self.provider_requests()[-1]["tools"]], ["mcp_web_lookup"])
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        methods = [req["method"] for path, req in self.server.requests if path == "/modern"]
+        self.assertEqual(methods.count("tools/call"), 1, methods)
+
+    def test_tui_journals_the_launch_model_so_resume_keeps_the_provider(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(
+            session={"directory": str(journal)},
+            providers={
+                "local": {"family": "openai_chat", "base_url": self.origin, "models": {"fixture": {}}},
+                "other": {"family": "openai_chat", "base_url": self.origin, "credential": {"environment": "OTHER_KEY"}, "models": {"second": {}}},
+            },
+        )
+        env = {**self.env, "OTHER_KEY": "other-secret"}
+        peer = TerminalPeer(self.argv("tui", "--model", "other/second"), 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  other/second")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        records = [json.loads(row)["payload"]["record"] for row in (journal / "journal.jsonl").read_text().splitlines()]
+        self.assertEqual(records[1:], [{"model": {"provider": "other", "id": "second"}}])
+        resumed = self.invoke("run", "--resume", "--prompt", "which", "--config", self.profile, env=env)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"Reply to which\n"), resumed.stderr)
+        self.assertEqual(self.provider_requests()[-1]["model"], "second")
+        self.assertEqual(self.server.provider_authorizations[-1], "Bearer other-secret")
+        # Without the recorded provider's credential the resume fails instead of using the default model.
+        refused = self.execute("run", "--resume", "--prompt", "which")
+        self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+        self.assertEqual(refused.stderr, b"foo: missing or invalid credential in environment variable OTHER_KEY. Set OTHER_KEY\n")
+
+    def test_tui_resume_needs_no_configured_model(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        profile = json.loads(self.profile.read_text(encoding="utf-8"))
+        del profile["model"]
+        profile["session"] = {"directory": str(journal)}
+        self.profile.write_text(json.dumps(profile), encoding="utf-8")
+        env = {key: value for key, value in self.env.items() if not key.endswith("_API_KEY")}
+        env["FOO_CONFIG_DIR"] = str(self.directory / "user config")
+        unselected = b'foo: config missing_value from defaults at model: no model selected and no provider has a credential. Run foo auth login PROVIDER or set "model" in config\n'
+        first = self.invoke("run", "--model", "local/fixture", "--prompt", "which", "--config", self.profile, env=env)
+        self.assertEqual((first.returncode, first.stdout), (0, b"Reply to which\n"), first.stderr)
+        resumed = self.invoke("run", "--resume", "--prompt", "again", "--config", self.profile, env=env)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"Reply to again\n"), resumed.stderr)
+        peer = TerminalPeer([self.binary, "tui", "--resume", "--config", self.profile], 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual(self.provider_requests()[-1]["model"], "fixture")
+        rows = (journal / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len([row for row in rows if "model" in json.loads(row)["payload"]["record"]]), 1)
+        (journal / "journal.jsonl").write_bytes((rows[0] + "\n").encode())
+        for command in (("run", "--resume", "--prompt", "again"), ("tui", "--resume")):
+            with self.subTest(command=command):
+                empty = self.invoke(*command, "--config", self.profile, env=env)
+                self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (2, b"", unselected))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

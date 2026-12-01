@@ -10,6 +10,7 @@ const journal = @import("journal");
 const tools = @import("tools");
 const process = @import("process");
 const mcp = @import("mcp");
+const tui = @import("tui");
 const alloc = std.mem.Allocator;
 const io = foo.io;
 
@@ -227,9 +228,10 @@ pub const Session = struct {
             .max_artifacts = limit.max_artifacts,
         };
         const settings = self.settings.runtime;
+        // The model is a journal record since format 2, so the identity covers only what must
+        // still match on resume: the working directory.
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        const endpoint = std.mem.sliceTo(settings.model.endpoint, '?');
-        for ([_][]const u8{ @tagName(settings.model.family), endpoint, settings.model.id, settings.cwd }) |part| {
+        for ([_][]const u8{settings.cwd}) |part| {
             var size: [8]u8 = undefined;
             std.mem.writeInt(u64, &size, part.len, .little);
             hash.update(&size);
@@ -283,6 +285,14 @@ pub const Session = struct {
             .store = if (self.local) |*local| local.store.interface() else null,
             .host = self.host,
         };
+    }
+
+    /// Takes the model of a switch or a restored selection. Everything else stays the launch
+    /// configuration: cached MCP peers borrow `mcp_servers` and `launch` from it for the life of
+    /// the session, and a switch resolves the same layers with another model anyway.
+    pub fn switchModel(self: *Session, switched: configuration.Effective) void {
+        self.settings.runtime.model = switched.runtime.model;
+        self.settings.selected = switched.selected;
     }
 
     fn noTool(_: *anyopaque, _: alloc, _: io.Context, _: foo.tool.Invocation) io.Error!foo.tool.Result {
@@ -608,3 +618,130 @@ fn mcpError(err: anyerror) io.Error {
         else => error.Unavailable,
     };
 }
+
+/// The host side of the TUI `/model` command: picker rows from `cli.models.list`, switches through
+/// `cli.models.select`, favorites in the user config directory, and a `model` journal record.
+pub const ModelSwitcher = struct {
+    app: *App,
+    session: *Session,
+    launch: configuration.Input,
+    config_directory: ?[]const u8,
+    arena: std.heap.ArenaAllocator,
+    favorites: cli.favorites.Favorites,
+    /// The provider of the current model, for a `/model id` without a slash.
+    provider: []const u8,
+    /// Lives until `deinit`; the TUI borrows the resolved model from it after a switch.
+    retained: std.heap.ArenaAllocator,
+
+    pub fn init(app: *App, session: *Session, launch: configuration.Input, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
+        // A bad favorites file never blocks the picker: it loads empty with a fault Ctrl+F reports.
+        var favorites = try cli.favorites.load(app.allocator, std_io, config_directory);
+        errdefer favorites.deinit();
+        return .{
+            .app = app,
+            .session = session,
+            .launch = launch,
+            .config_directory = config_directory,
+            .arena = .init(app.allocator),
+            .retained = .init(app.allocator),
+            .favorites = favorites,
+            .provider = try app.allocator.dupe(u8, session.settings.selected.provider),
+        };
+    }
+
+    pub fn deinit(self: *ModelSwitcher) void {
+        self.app.allocator.free(self.provider);
+        self.favorites.deinit();
+        self.arena.deinit();
+        self.retained.deinit();
+    }
+
+    pub fn interface(self: *ModelSwitcher) tui.Models {
+        return .{ .context = self, .list_fn = list, .select_fn = select, .favorite_fn = favorite };
+    }
+
+    fn list(raw: *anyopaque, operation: io.Context) io.Error![]const tui.Choice {
+        const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const listing = cli.models.list(a, operation, self.session.settings, &self.app.authentication, .{}) catch |err| return switch (err) {
+            error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| shared,
+            else => error.Unavailable,
+        };
+        var pinned: std.ArrayList(tui.Choice) = .empty;
+        var rest: std.ArrayList(tui.Choice) = .empty;
+        for (listing.rows) |row| {
+            if (row.status != .ready) continue;
+            var window: [16]u8 = undefined;
+            const context = if (row.context) |tokens| try a.dupe(u8, cli.models.humanize(&window, tokens)) else "";
+            const liked = self.favorites.contains(row.provider, row.id);
+            try (if (liked) &pinned else &rest).append(a, .{
+                .provider = row.provider,
+                .id = row.id,
+                .name = row.name,
+                .context = context,
+                .favorite = liked,
+            });
+        }
+        try pinned.appendSlice(a, rest.items);
+        return pinned.items;
+    }
+
+    fn select(raw: *anyopaque, operation: io.Context, text: []const u8) io.Error!tui.Switch {
+        const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
+        var scratch = std.heap.ArenaAllocator.init(self.app.allocator);
+        errdefer scratch.deinit();
+        const a = scratch.allocator();
+        switch (try cli.models.select(a, operation, self.launch, &self.app.authentication, text, self.provider, .switched)) {
+            .failed => |failure| {
+                const copy = try self.retained.allocator().dupe(u8, failure.message);
+                scratch.deinit();
+                return .{ .failed = copy };
+            },
+            .model => |resolved| {
+                var effective = resolved;
+                // A bare id resolves against `self.provider`, which the switch replaces below.
+                effective.selected.provider = try a.dupe(u8, effective.selected.provider);
+                if (self.session.local) |*local| {
+                    cli.models.record(local.store.interface(), operation, effective) catch |err| switch (err) {
+                        error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| return shared,
+                        else => {
+                            scratch.deinit();
+                            return .{ .failed = "the journal rejected the model record" };
+                        },
+                    };
+                }
+                const provider = try self.app.allocator.dupe(u8, effective.selected.provider);
+                self.app.allocator.free(self.provider);
+                self.provider = provider;
+                self.session.switchModel(effective);
+                self.retained.deinit();
+                self.retained = scratch;
+                return .{ .model = .{ .model = effective.runtime.model, .provider = effective.selected.provider, .id = effective.selected.model } };
+            },
+        }
+    }
+
+    /// Reloads the file, toggles, and saves, so another instance's additions survive and the
+    /// picker never shows a toggle the file does not hold.
+    fn favorite(raw: *anyopaque, operation: io.Context, provider: []const u8, id: []const u8) io.Error!?[]const u8 {
+        const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
+        try operation.check();
+        const directory = self.config_directory orelse return "no user configuration directory. Set FOO_CONFIG_DIR to an absolute path";
+        const saved = cli.favorites.update(self.app.allocator, operation.io, directory, provider, id) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Malformed => try self.fileMessage("favorites file is malformed", directory),
+            error.Unreadable => try self.fileMessage("favorites file is unreadable", directory),
+            error.IoFailure, error.LimitExceeded => try self.fileMessage("could not write", directory),
+            error.Busy => "favorites are being updated by another foo. Try again",
+        };
+        self.favorites.deinit();
+        self.favorites = saved;
+        return null;
+    }
+
+    fn fileMessage(self: *ModelSwitcher, what: []const u8, directory: []const u8) io.Error![]const u8 {
+        const path = try std.fs.path.join(self.retained.allocator(), &.{ directory, cli.favorites.file_name });
+        return std.fmt.allocPrint(self.retained.allocator(), "{s}: {s}", .{ what, path });
+    }
+};

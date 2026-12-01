@@ -64,6 +64,23 @@ pub const Provider = struct {
     stream_fn: *const fn (*anyopaque, std.mem.Allocator, io.Context, Request, Sink, *io.Delivery) Error!Response,
 };
 
+/// The supported context conversion for a model switch. Replay blocks that are not compatible
+/// with `model` are dropped, and so is any message left with no blocks. Other blocks stay as
+/// they are; the result borrows them from `messages`. Use an arena.
+pub fn convert(allocator: std.mem.Allocator, messages: []const Message, model: config.Model) std.mem.Allocator.Error![]const Message {
+    var kept: std.ArrayList(Message) = .empty;
+    for (messages) |message| {
+        var blocks: std.ArrayList(Block) = .empty;
+        for (message.blocks) |block| {
+            if (block == .replay and !block.replay.compatible(model)) continue;
+            try blocks.append(allocator, block);
+        }
+        if (blocks.items.len == 0) continue;
+        try kept.append(allocator, .{ .role = message.role, .blocks = blocks.items });
+    }
+    return kept.items;
+}
+
 /// Use an arena (or reclaim all allocations together) on success and failure.
 pub fn copyMessage(allocator: std.mem.Allocator, message: Message) std.mem.Allocator.Error!Message {
     const blocks = try allocator.alloc(Block, message.blocks.len);

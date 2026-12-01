@@ -904,7 +904,7 @@
         "Checked plan section in docs/plan/usability.md with evidence per box.",
         "Swarm verdict at the exact head SHA, base and head SHAs recorded."
       ],
-      "status": "planned",
+      "status": "in_progress",
       "linear": {
         "id": "ENG-1549",
         "uuid": "9f612151-6764-4f02-8448-d989dc30b52e",

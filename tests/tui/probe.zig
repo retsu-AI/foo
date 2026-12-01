@@ -10,6 +10,8 @@ pub fn main(init: std.process.Init) !void {
     var fixture: Fixture = .{
         .marker = init.environ_map.get("FOO_TUI_TEST_MARKER"),
     };
+    var models: Models = .{ .allocator = init.gpa };
+    defer models.deinit();
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -32,6 +34,8 @@ pub fn main(init: std.process.Init) !void {
             .services = .{ .provider = .{ .context = &fixture, .stream_fn = Fixture.reply } },
         },
         .environ = init.environ_map,
+        .selected = "fixture/fixture",
+        .models = models.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -43,6 +47,16 @@ pub fn main(init: std.process.Init) !void {
             options.no_color = true;
         } else if (std.mem.eql(u8, argument, "--small-budget")) {
             options.input.settings.limits.transcript_bytes = 1024;
+        } else if (std.mem.eql(u8, argument, "--no-models")) {
+            options.models = null;
+        } else if (std.mem.eql(u8, argument, "--many-models")) {
+            models.many = true;
+        } else if (std.mem.eql(u8, argument, "--favorites-malformed")) {
+            models.malformed = true;
+        } else if (std.mem.eql(u8, argument, "--favorites-unwritable")) {
+            models.unwritable = true;
+        } else if (std.mem.eql(u8, argument, "--no-ready-models")) {
+            models.none_ready = true;
         } else return error.InvalidArgument;
     }
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
@@ -149,6 +163,21 @@ const Fixture = struct {
             const answer = try std.fmt.allocPrint(a, "history: {d} previous prompts, {d} tool results", .{ user_count, existing_tools });
             return finish(a, operation, sink, answer);
         }
+        if (std.mem.eql(u8, prompt, "which")) {
+            var replay_count: usize = 0;
+            for (request.messages) |message| for (message.blocks) |block| {
+                replay_count += @intFromBool(block == .replay);
+            };
+            return finish(a, operation, sink, try std.fmt.allocPrint(a, "model: {s} at {s}, {d} replay blocks", .{ request.model.id, request.model.endpoint, replay_count }));
+        }
+        if (std.mem.eql(u8, prompt, "replay")) {
+            const blocks = try a.dupe(foo.provider.Block, &.{
+                .{ .text = "replayed" },
+                .{ .replay = .{ .family = request.model.family, .endpoint = request.model.endpoint, .model = request.model.id, .bytes = "opaque" } },
+            });
+            try sink.emit(operation, .{ .text = "replayed" });
+            return .{ .message = .{ .role = .assistant, .blocks = blocks }, .stop = .end_turn };
+        }
         return finish(a, operation, sink, try std.fmt.allocPrint(a, "answer: {s}", .{prompt}));
     }
 
@@ -192,3 +221,111 @@ fn response(a: std.mem.Allocator, answer: []const u8) foo.provider.Error!foo.pro
     const blocks = try a.dupe(foo.provider.Block, &.{.{ .text = answer }});
     return .{ .message = .{ .role = .assistant, .blocks = blocks }, .stop = .end_turn };
 }
+
+/// A scripted `tui.Models`: three ready models (one marked current), favorites kept in memory.
+const Models = struct {
+    allocator: std.mem.Allocator,
+    arena: ?std.heap.ArenaAllocator = null,
+    /// The last switch result, which the UI borrows until the next switch.
+    retained: ?std.heap.ArenaAllocator = null,
+    favorites: std.ArrayList([]const u8) = .empty,
+    many: bool = false,
+    malformed: bool = false,
+    /// Toggles fail at save time, so the picker must not show them.
+    unwritable: bool = false,
+    none_ready: bool = false,
+    selects: usize = 0,
+
+    const catalog = [_]tui.Choice{
+        .{ .provider = "fixture", .id = "fixture", .name = "Fixture model", .context = "200K" },
+        .{ .provider = "fixture", .id = "fixture-mini", .name = "Fixture Mini", .context = "128K" },
+        .{ .provider = "other", .id = "big", .name = "Other Big", .context = "1M" },
+    };
+
+    fn deinit(self: *Models) void {
+        for (self.favorites.items) |item| self.allocator.free(item);
+        self.favorites.deinit(self.allocator);
+        if (self.arena) |*arena| arena.deinit();
+        if (self.retained) |*arena| arena.deinit();
+    }
+
+    fn interface(self: *Models) tui.Models {
+        return .{ .context = self, .list_fn = list, .select_fn = select, .favorite_fn = favorite };
+    }
+
+    fn liked(self: *const Models, provider: []const u8, id: []const u8) bool {
+        for (self.favorites.items) |item| {
+            if (item.len == provider.len + 1 + id.len and std.mem.startsWith(u8, item, provider) and std.mem.endsWith(u8, item, id)) return true;
+        }
+        return false;
+    }
+
+    fn scratch(self: *Models) std.mem.Allocator {
+        if (self.arena) |*arena| arena.deinit();
+        self.arena = .init(self.allocator);
+        return self.arena.?.allocator();
+    }
+
+    fn list(raw: *anyopaque, operation: foo.io.Context) foo.io.Error![]const tui.Choice {
+        const self: *Models = @ptrCast(@alignCast(raw));
+        try operation.check();
+        const a = self.scratch();
+        var pinned: std.ArrayList(tui.Choice) = .empty;
+        var rest: std.ArrayList(tui.Choice) = .empty;
+        const count: usize = if (self.none_ready) 0 else if (self.many) 60 else catalog.len;
+        for (0..count) |index| {
+            var choice = catalog[index % catalog.len];
+            if (index >= catalog.len) {
+                choice.id = try std.fmt.allocPrint(a, "model-{d:0>2}", .{index});
+                choice.name = try std.fmt.allocPrint(a, "Generated {d}", .{index});
+            }
+            choice.favorite = self.liked(choice.provider, choice.id);
+            try (if (choice.favorite) &pinned else &rest).append(a, choice);
+        }
+        try pinned.appendSlice(a, rest.items);
+        return pinned.items;
+    }
+
+    fn select(raw: *anyopaque, operation: foo.io.Context, text: []const u8) foo.io.Error!tui.Switch {
+        const self: *Models = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.retained) |*arena| arena.deinit();
+        self.retained = .init(self.allocator);
+        const a = self.retained.?.allocator();
+        self.selects += 1;
+        const slash = std.mem.indexOfScalar(u8, text, '/');
+        const provider = if (slash) |at| text[0..at] else "fixture";
+        const id = if (slash) |at| text[at + 1 ..] else text;
+        if (std.mem.eql(u8, provider, "locked")) return .{ .failed = "no credential for locked. Run foo auth login locked or set LOCKED_API_KEY" };
+        for (catalog) |choice| {
+            if (!std.mem.eql(u8, choice.provider, provider) or !std.mem.eql(u8, choice.id, id)) continue;
+            const owned_provider = try a.dupe(u8, provider);
+            const owned_id = try a.dupe(u8, id);
+            return .{ .model = .{
+                .model = .{
+                    .family = if (std.mem.eql(u8, provider, "other")) .anthropic_messages else .openai_responses,
+                    .endpoint = try std.fmt.allocPrint(a, "https://{s}.invalid", .{provider}),
+                    .id = owned_id,
+                },
+                .provider = owned_provider,
+                .id = owned_id,
+            } };
+        }
+        return .{ .failed = try std.fmt.allocPrint(a, "unknown model {s}/{s}", .{ provider, id }) };
+    }
+
+    fn favorite(raw: *anyopaque, operation: foo.io.Context, provider: []const u8, id: []const u8) foo.io.Error!?[]const u8 {
+        const self: *Models = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.malformed) return "favorites file is malformed: /fixture/favorites.json";
+        if (self.unwritable) return "could not write: /fixture/favorites.json";
+        for (self.favorites.items, 0..) |item, index| {
+            if (item.len == provider.len + 1 + id.len and std.mem.startsWith(u8, item, provider) and std.mem.endsWith(u8, item, id)) {
+                self.allocator.free(self.favorites.orderedRemove(index));
+                return null;
+            }
+        }
+        try self.favorites.append(self.allocator, try std.mem.concat(self.allocator, u8, &.{ provider, "/", id }));
+        return null;
+    }
+};

@@ -5,6 +5,8 @@ const text = @import("text.zig");
 
 pub const max_columns = 192;
 pub const max_rows = 100;
+/// A notice may take this many status rows so its meaning survives a narrow terminal.
+pub const status_rows = 3;
 pub const preview_bytes = 16 * 1024;
 const row_bytes = max_columns * 8;
 const scrollback = 384;
@@ -85,6 +87,92 @@ const Layout = struct {
 };
 
 pub const Position = struct { line: usize, column: usize };
+
+/// One pickable model. Slices belong to the host until its next listing.
+pub const Choice = struct {
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8,
+    /// The context window as the host shows it, for example "200K". Empty when unknown.
+    context: []const u8 = "",
+    favorite: bool = false,
+};
+
+/// The status row. `text` then two spaces and `suffix` when both fit. When space is short the
+/// suffix goes first; then a `wrap`ping text takes up to `status_rows` rows, a fixed one is clipped.
+pub const StatusView = struct {
+    text: []const u8,
+    /// The current `provider/id`.
+    suffix: []const u8 = "",
+    failed: bool = false,
+    wrap: bool = false,
+};
+
+/// What the picker pane shows in place of the transcript.
+pub const PickerView = struct {
+    rows: []const Choice,
+    filter: []const u8,
+    cursor: usize,
+    scroll: *usize,
+    /// The `provider/id` behind the next run, marked `current`.
+    current: []const u8,
+    /// Shown when no row is ready at all, before any filter applies.
+    empty: []const u8,
+};
+
+/// The longest prefix of `bytes` that fits `width` cells, so a pane row never wraps.
+pub fn clip(bytes: []const u8, width: usize) []const u8 {
+    var at: usize = 0;
+    var used: usize = 0;
+    while (at < bytes.len) {
+        const cluster = text.cluster(bytes[at..]);
+        if (cluster.line_break or used + cluster.width > width) break;
+        used += cluster.width;
+        at += cluster.length;
+    }
+    return bytes[0..at];
+}
+
+/// The cells `bytes` take on one row.
+fn columns(bytes: []const u8) usize {
+    var at: usize = 0;
+    var used: usize = 0;
+    while (at < bytes.len) {
+        const cluster = text.cluster(bytes[at..]);
+        if (cluster.line_break) break;
+        used += cluster.width;
+        at += cluster.length;
+    }
+    return used;
+}
+
+/// The next row of `bytes` at `width`, broken at the last space when a word would be cut. Words
+/// longer than a row are cut. Returns the row and what follows it.
+pub fn wrap(bytes: []const u8, width: usize) struct { row: []const u8, rest: []const u8 } {
+    var row = clip(bytes, width);
+    if (row.len < bytes.len and bytes[row.len] != ' ') {
+        if (std.mem.lastIndexOfScalar(u8, row, ' ')) |space| {
+            if (space != 0) row = row[0..space];
+        }
+    }
+    return .{ .row = row, .rest = std.mem.trimStart(u8, bytes[row.len..], " ") };
+}
+
+test "wrap breaks at spaces and cuts words longer than a row" {
+    var step = wrap("missing credential in LOCKED_API_KEY. Set LOCKED_API_KEY", 24);
+    try std.testing.expectEqualStrings("missing credential in", step.row);
+    step = wrap(step.rest, 24);
+    try std.testing.expectEqualStrings("LOCKED_API_KEY. Set", step.row);
+    step = wrap(step.rest, 24);
+    try std.testing.expectEqualStrings("LOCKED_API_KEY", step.row);
+    try std.testing.expectEqualStrings("", step.rest);
+    step = wrap("abcdefghij", 4);
+    try std.testing.expectEqualStrings("abcd", step.row);
+    try std.testing.expectEqualStrings("efghij", step.rest);
+    step = wrap("ab cd", 2);
+    try std.testing.expectEqualStrings("ab", step.row);
+    try std.testing.expectEqualStrings("cd", step.rest);
+}
 
 pub const Log = struct {
     allocator: std.mem.Allocator,
@@ -182,24 +270,27 @@ pub const Frame = struct {
     preview: Layout,
     editor: Layout,
     status: Layout,
+    picker: Layout,
     scroll: usize = 0,
 
     pub const Size = struct { columns: usize, rows: usize };
     const View = struct { start: usize, padding: usize };
+    const row_count = max_rows + scrollback + max_rows + status_rows + max_rows;
 
     pub fn init(a: std.mem.Allocator) !Frame {
-        const rows = try a.alloc(Row, max_rows + scrollback + max_rows + 1);
+        const rows = try a.alloc(Row, row_count);
         return .{
             .allocator = a,
             .last = rows[0..max_rows],
             .preview = .{ .rows = rows[max_rows..][0..scrollback] },
             .editor = .{ .rows = rows[max_rows + scrollback ..][0..max_rows] },
-            .status = .{ .rows = rows[rows.len - 1 ..] },
+            .status = .{ .rows = rows[max_rows + scrollback + max_rows ..][0..status_rows] },
+            .picker = .{ .rows = rows[rows.len - max_rows ..] },
         };
     }
 
     pub fn deinit(self: *Frame) void {
-        self.allocator.free(self.last.ptr[0 .. max_rows + scrollback + max_rows + 1]);
+        self.allocator.free(self.last.ptr[0..row_count]);
     }
 
     pub fn render(
@@ -210,8 +301,8 @@ pub const Frame = struct {
         preview: []const u8,
         editor: []const u8,
         cursor: usize,
-        status: []const u8,
-        status_error: bool,
+        status: StatusView,
+        picker: ?PickerView,
         colors: ?@FieldType(config.Tui, "colors"),
     ) !void {
         const a = self.allocator;
@@ -228,10 +319,6 @@ pub const Frame = struct {
         self.editor.start(.normal);
         _ = self.editor.cells("> ", null);
         const point = self.editor.cells(editor, cursor).?;
-        self.status.reset(width);
-        self.status.start(if (status_error) .@"error" else .status);
-        const status_slice = status[0..@min(width, status.len)];
-        _ = self.status.cells(status_slice, null);
 
         const editor_height = @min(self.editor.total, @min(4, @max(1, size.rows / 3)));
         const editor_start = @min(point.line -| (editor_height - 1), self.editor.total - editor_height);
@@ -242,18 +329,23 @@ pub const Frame = struct {
             _ = self.editor.cells("> ", null);
             _ = self.editor.cells(editor, null);
         }
-        const status_height: usize = @intFromBool(size.rows >= 2);
+        const status_height = self.layoutStatus(status, width, if (size.rows < 2) 0 else @min(status_rows, size.rows - editor_height - @intFromBool(size.rows >= 3)));
         const height = size.rows - editor_height - status_height;
         const available = @min(log.layout.total, scrollback) + @min(self.preview.total, scrollback);
         const pane = self.viewport(height, available);
-        const editor_cursor: Position = .{ .line = height + point.line - editor_start, .column = point.column };
+        var editor_cursor: Position = .{ .line = height + point.line - editor_start, .column = point.column };
+        if (picker) |list| {
+            if (self.layoutPicker(list, width, height)) |filter_cursor| editor_cursor = filter_cursor;
+        }
         for (0..size.rows) |line| {
-            const row: *const Row = if (line < height)
+            const row: *const Row = if (line < height and picker != null)
+                (if (line < self.picker.total) self.picker.row(line) else &Row.empty)
+            else if (line < height)
                 self.transcriptRow(log, pane, line)
             else if (line < height + editor_height)
                 self.editor.row(editor_start + line - height)
             else
-                self.status.row(0);
+                self.status.row(line - height - editor_height);
             if (resized or !self.last[line].same(row)) {
                 try cup(a, output, .{ .line = line, .column = 0 });
                 try output.appendSlice(a, "\x1b[2K");
@@ -279,6 +371,87 @@ pub const Frame = struct {
             self.last_cursor = editor_cursor;
         }
         self.size = size;
+    }
+
+    /// Fills the status layout and returns its rows, at most `max`. One row holds text and suffix
+    /// when they fit. When they do not, the suffix goes; a wrapping text then takes the rows it
+    /// needs, a fixed one is clipped to one row.
+    fn layoutStatus(self: *Frame, status: StatusView, width: usize, max: usize) usize {
+        self.status.reset(width);
+        if (max == 0) return 0;
+        const style: Style = if (status.failed) .@"error" else .status;
+        const text_width = columns(status.text);
+        const suffix_width = if (status.suffix.len == 0) 0 else 2 + columns(status.suffix);
+        if (text_width + suffix_width <= width or !status.wrap) {
+            self.status.start(style);
+            _ = self.status.cells(clip(status.text, width), null);
+            if (text_width + suffix_width <= width and status.suffix.len != 0) {
+                _ = self.status.cells("  ", null);
+                _ = self.status.cells(status.suffix, null);
+            }
+            return 1;
+        }
+        return self.wrapped(&self.status, style, status.text, width, max);
+    }
+
+    /// Lays `bytes` out on up to `max` rows of `layout`, broken at spaces, and returns the rows.
+    fn wrapped(_: *Frame, layout: *Layout, style: Style, bytes: []const u8, width: usize, max: usize) usize {
+        var rest = bytes;
+        var count: usize = 0;
+        while (count < max) {
+            const step = wrap(rest, width);
+            layout.start(style);
+            _ = layout.cells(step.row, null);
+            count += 1;
+            if (step.rest.len == 0 or step.row.len == 0) break;
+            rest = step.rest;
+        }
+        return count;
+    }
+
+    /// Fills the picker layout: a filter line, then one clipped row per visible choice, with the
+    /// cursor row kept in view. Returns where the terminal cursor goes on the filter line.
+    fn layoutPicker(self: *Frame, list: PickerView, width: usize, height: usize) ?Position {
+        self.picker.reset(width);
+        if (height == 0) return null;
+        const filter_prefix = "Model: ";
+        self.picker.start(.status);
+        _ = self.picker.cells(clip(filter_prefix, width), null);
+        _ = self.picker.cells(clip(list.filter, width -| self.picker.row(0).columns), null);
+        const filter_cursor: Position = .{ .line = 0, .column = self.picker.row(0).columns };
+        const body = height - 1;
+        if (list.rows.len == 0) {
+            _ = self.wrapped(&self.picker, .@"error", if (list.filter.len == 0) list.empty else "No model matches the filter", width, body);
+            return filter_cursor;
+        }
+        var widths: [2]usize = .{ 0, 0 };
+        for (list.rows) |choice| {
+            widths[0] = @max(widths[0], @min(48, choice.provider.len + 1 + choice.id.len));
+            widths[1] = @max(widths[1], @min(32, choice.name.len));
+        }
+        if (body == 0) return filter_cursor;
+        list.scroll.* = @min(list.scroll.*, list.rows.len -| body);
+        if (list.cursor < list.scroll.*) list.scroll.* = list.cursor;
+        if (list.cursor >= list.scroll.* + body) list.scroll.* = list.cursor + 1 - body;
+        const end = @min(list.rows.len, list.scroll.* + body);
+        for (list.rows[list.scroll.*..end], list.scroll.*..) |choice, index| {
+            var buffer: [row_bytes]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buffer);
+            const marker: []const u8 = if (index == list.cursor) "> " else "  ";
+            const favorite: []const u8 = if (choice.favorite) "* " else "  ";
+            writer.print("{s}{s}{s}/{s}", .{ marker, favorite, choice.provider, choice.id }) catch {};
+            writer.splatByteAll(' ', (widths[0] + 2) -| (choice.provider.len + 1 + choice.id.len)) catch {};
+            writer.print("{s}", .{choice.name}) catch {};
+            writer.splatByteAll(' ', (widths[1] + 2) -| choice.name.len) catch {};
+            writer.print("{s:<6}", .{choice.context}) catch {};
+            const is_current = choice.provider.len + 1 + choice.id.len == list.current.len and
+                std.mem.startsWith(u8, list.current, choice.provider) and list.current[choice.provider.len] == '/' and
+                std.mem.endsWith(u8, list.current, choice.id);
+            if (is_current) writer.writeAll(" current") catch {};
+            self.picker.start(if (index == list.cursor) .tool else .normal);
+            _ = self.picker.cells(clip(writer.buffered(), width), null);
+        }
+        return filter_cursor;
     }
 
     fn viewport(self: *Frame, height: usize, available: usize) View {

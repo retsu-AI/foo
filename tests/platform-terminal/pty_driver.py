@@ -20,6 +20,78 @@ else:
 TIMEOUT = 10
 
 
+class Screen:
+    """The visible cells after replaying a VT byte stream.
+
+    Both renderers write with CUP, EL, ED, SGR and plain text. ConPTY repaints with CR, LF,
+    autowrap and cursor hiding too, so those are honoured and other private sequences skipped.
+    """
+
+    def __init__(self, columns, rows):
+        self.columns = columns
+        self.rows = rows
+        self.lines = [[" "] * columns for _ in range(rows)]
+        self.line = 0
+        self.column = 0
+
+    def feed(self, capture):
+        text = capture.decode("utf-8", "replace")
+        at = 0
+        while at < len(text):
+            char = text[at]
+            if char == "\x1b":
+                at = self.escape(text, at)
+                continue
+            at += 1
+            if char == "\r":
+                self.column = 0
+            elif char == "\n":
+                self.line = min(self.line + 1, self.rows - 1)
+            elif char == "\x07":
+                pass
+            elif char >= " ":
+                if self.column >= self.columns:
+                    self.column = 0
+                    self.line = min(self.line + 1, self.rows - 1)
+                self.lines[self.line][self.column] = char
+                self.column += 1
+        return self
+
+    def escape(self, text, at):
+        if text.startswith("\x1b]", at):
+            end = text.find("\x07", at)
+            return len(text) if end < 0 else end + 1
+        if not text.startswith("\x1b[", at):
+            return at + 2
+        end = at + 2
+        while end < len(text) and not "\x40" <= text[end] <= "\x7e":
+            end += 1
+        if end >= len(text):
+            return len(text)
+        final = text[end]
+        parameters = text[at + 2:end]
+        numbers = [int(part) if part.isdigit() else 0 for part in parameters.lstrip("?").split(";")]
+        if final == "H" and not parameters.startswith("?"):
+            self.line = min(max(numbers[0], 1), self.rows) - 1
+            self.column = min(max(numbers[1] if len(numbers) > 1 else 1, 1), self.columns) - 1
+        elif final == "K":
+            mode = numbers[0]
+            start = 0 if mode in (1, 2) else self.column
+            stop = self.column + 1 if mode == 1 else self.columns
+            for column in range(start, min(stop, self.columns)):
+                self.lines[self.line][column] = " "
+        elif final == "J":
+            self.lines = [[" "] * self.columns for _ in range(self.rows)]
+        return end + 1
+
+    def text(self):
+        return ["".join(cells).rstrip() for cells in self.lines]
+
+    def joined(self):
+        """Visible rows as one line, so a sentence wrapped across rows reads as written."""
+        return " ".join(row.strip() for row in self.text() if row.strip())
+
+
 class UnixPty:
     def __init__(self, arguments, columns, rows, environment=None, stderr_pipe=False, *, cwd=None):
         self.master, self.slave = pty.openpty()
@@ -113,6 +185,8 @@ class TerminalPeer:
             self.device = ConPty(arguments, columns, rows, environment, cwd=cwd)
         else:
             self.device = UnixPty(arguments, columns, rows, environment, stderr_pipe, cwd=cwd)
+        self.columns = columns
+        self.rows = rows
         self.condition = threading.Condition()
         self.data = bytearray()
         self.failure = None
@@ -169,7 +243,28 @@ class TerminalPeer:
         self.device.send(data.encode("utf-8") if isinstance(data, str) else data)
 
     def resize(self, columns, rows):
+        self.columns = columns
+        self.rows = rows
         self.device.resize(columns, rows)
+
+    def screen(self):
+        """The visible rows right now, from everything captured so far."""
+        return Screen(self.columns, self.rows).feed(self.capture()).text()
+
+    def expect_visible(self, sentence, *, timeout=TIMEOUT):
+        """Waits until `sentence` reads on the screen, across wrapped rows, and returns the rows."""
+        end = time.monotonic() + timeout
+        while True:
+            screen = Screen(self.columns, self.rows).feed(self.capture())
+            if sentence in screen.joined():
+                return screen.text()
+            if self.failure is not None:
+                raise self.failure
+            remaining = end - time.monotonic()
+            if self.ended or remaining <= 0:
+                raise AssertionError(f"{sentence!r} is not on the {platform.system()} screen: {screen.text()!r}")
+            with self.condition:
+                self.condition.wait(min(remaining, 0.05))
 
     def wait(self, timeout=TIMEOUT):
         return self.device.wait(timeout)

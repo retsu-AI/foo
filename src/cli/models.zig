@@ -5,7 +5,11 @@ const foo = @import("foo");
 const auth = @import("auth");
 const config = @import("configuration");
 const builtins = @import("builtins");
+const root = @import("root.zig");
 const cfg = foo.config;
+const missingCredential = root.missingCredential;
+const missingCredentialMessage = root.missingCredentialMessage;
+const describe = root.describeDiagnostic;
 
 pub const Status = union(enum) {
     ready,
@@ -140,4 +144,319 @@ test "context windows are humanized" {
     try std.testing.expectEqualStrings("200K", humanize(&buffer, 200_000));
     try std.testing.expectEqualStrings("33K", humanize(&buffer, 32_768));
     try std.testing.expectEqualStrings("512", humanize(&buffer, 512));
+}
+
+pub const Switch = union(enum) {
+    /// The resolved launch for the new model. `runtime.model` is what the next run sends.
+    model: config.Effective,
+    failed: Failure,
+};
+
+/// The status row sentence, and how a command-line frontend exits on it.
+pub const Failure = struct { message: []const u8, exit: root.Exit };
+
+pub const SwitchError = std.mem.Allocator.Error || error{ Cancelled, DeadlineExceeded };
+
+/// Who selects. A TUI `switched` model must be one its user provider lists, and the launch's
+/// command-line model flags described the launch model, so they are dropped. A `restored`
+/// selection from the journal accepts an ad hoc id as `--model` did, and keeps this invocation's
+/// explicit `--endpoint`, `--family` and `--credential-env`, which describe how to reach whatever
+/// model the session runs. A built-in accepts any id either way.
+pub const Rule = enum { switched, restored };
+
+/// Resolves `text` (`provider/id`, or `id` against `current`) with the launch's configuration
+/// layers, then checks the credential as the CLI does. The one rule behind the TUI `/model`
+/// switch and the recorded selection that `--resume` restores.
+pub fn select(a: std.mem.Allocator, operation: foo.io.Context, launch: config.Input, resolver: *const auth.Resolver, text: []const u8, current: []const u8, rule: Rule) SwitchError!Switch {
+    const qualified = if (std.mem.indexOfScalar(u8, text, '/') == null) try std.mem.concat(a, u8, &.{ current, "/", text }) else text;
+    if (std.mem.indexOfAny(u8, text, " \t\r\n") != null or !foo.config.validId(text, .model))
+        return .{ .failed = .{ .message = try std.fmt.allocPrint(a, "unknown model {s}", .{qualified}), .exit = .usage } };
+    var input = launch;
+    input.model_optional = false;
+    input.readiness = null;
+    input.model_patch = switch (rule) {
+        .switched => .{ .ad_hoc = false },
+        .restored => .{ .endpoint = launch.model_patch.endpoint, .family = launch.model_patch.family, .credential_env = launch.model_patch.credential_env },
+    };
+    input.model_patch.selection = text;
+    if (std.mem.indexOfScalar(u8, text, '/') == null) input.model_patch.provider = current;
+    return resolveLaunch(a, operation, input, resolver, qualified);
+}
+
+/// The fresh run's failure for a launch that selects nothing, in its words.
+fn required(a: std.mem.Allocator, operation: foo.io.Context, launch: config.Input, resolver: *const auth.Resolver) SwitchError!Switch {
+    var input = launch;
+    input.model_optional = false;
+    input.readiness = null;
+    return resolveLaunch(a, operation, input, resolver, null);
+}
+
+/// Resolves and checks the credential as the CLI does. With `qualified`, a command-line `model`
+/// or `provider` rejection is an unknown model.
+fn resolveLaunch(a: std.mem.Allocator, operation: foo.io.Context, input: config.Input, resolver: *const auth.Resolver, qualified: ?[]const u8) SwitchError!Switch {
+    var diagnostic: ?config.Diagnostic = null;
+    const effective = config.resolve(a, operation, input, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| return shared,
+        else => {
+            const detail = diagnostic orelse return .{ .failed = .{ .message = @errorName(err), .exit = .usage } };
+            if (qualified) |name| if (detail.source == .command_line and detail.message == null and (std.mem.eql(u8, detail.path, "model") or std.mem.eql(u8, detail.path, "provider")))
+                return .{ .failed = .{ .message = try std.fmt.allocPrint(a, "unknown model {s}", .{name}), .exit = .usage } };
+            return .{ .failed = .{ .message = try describe(a, detail), .exit = .usage } };
+        },
+    };
+    if (try credentialFailure(a, operation, effective.runtime.model, resolver)) |failure| return .{ .failed = failure };
+    return .{ .model = effective };
+}
+
+/// The CLI's sentence and exit for a model whose credential is missing or whose store is broken.
+pub fn credentialFailure(a: std.mem.Allocator, operation: foo.io.Context, model: foo.config.Model, resolver: *const auth.Resolver) SwitchError!?Failure {
+    const missing = missingCredential(a, operation, model, resolver) catch |err| return switch (err) {
+        error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| shared,
+        else => root.authFailureMessage(a, resolver.store, err) catch |shared| switch (shared) {
+            error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |e| return e,
+            else => Failure{ .message = @errorName(shared), .exit = .storage },
+        },
+    };
+    const reference = missing orelse return null;
+    return .{
+        .message = try missingCredentialMessage(a, reference),
+        .exit = if (reference == .auth) .provider else .usage,
+    };
+}
+
+pub const Prepared = union(enum) {
+    /// The launch to run with. `recovery` is the journal's state when the session resumed.
+    ready: struct { settings: config.Effective, recovery: ?foo.session.Recovery },
+    failed: Failure,
+};
+
+/// The one order every frontend follows before its first run: on resume, restore the journal's
+/// recorded selection unless the command line named `--model` or `--provider`; check the
+/// credential of the model the runs will send; then journal that model when the journal does not
+/// already hold it, so a later resume never falls back to the configuration default. A recorded
+/// model that can no longer be used is a failure in the switch's words. A resume resolves its
+/// launch with `model_optional`, so a journal without a model record leaves nothing selected; that
+/// fails as a fresh run without a selection does.
+pub fn prepare(a: std.mem.Allocator, operation: foo.io.Context, launch: config.Input, resolver: *const auth.Resolver, effective: config.Effective, store: ?foo.session.Store, mode: root.SessionMode) SwitchError!Prepared {
+    var settings = effective;
+    var recovery: ?foo.session.Recovery = null;
+    if (mode == .@"resume") {
+        const journal = store orelse return .{ .failed = .{ .message = "configured session store is unavailable", .exit = .storage } };
+        const recovered = journal.load_fn(journal.context, a, operation) catch |err| return switch (err) {
+            error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => |shared| shared,
+            else => .{ .failed = .{ .message = "run ended with storage_error", .exit = .storage } },
+        };
+        recovery = recovered;
+        const overridden = launch.model_patch.selection != null or launch.model_patch.provider != null;
+        if (recovered.model) |selection| if (!overridden) {
+            const text = try std.mem.concat(a, u8, &.{ selection.provider, "/", selection.id });
+            switch (try select(a, operation, launch, resolver, text, effective.selected.provider, .restored)) {
+                .failed => |failure| return .{ .failed = failure },
+                .model => |restored| settings = restored,
+            }
+        };
+    }
+    if (settings.selected.provider.len == 0) switch (try required(a, operation, launch, resolver)) {
+        .failed => |failure| return .{ .failed = failure },
+        .model => |selected| settings = selected,
+    };
+    if (try credentialFailure(a, operation, settings.runtime.model, resolver)) |failure| return .{ .failed = failure };
+    // A resume with unresolved tool effects is refused before any run, so it leaves the journal
+    // as it is; a model record inside an open tool batch would be rejected anyway.
+    const refused = if (recovery) |recovered| recovered.uncertain_call_ids.len != 0 else false;
+    if (store != null and !refused) {
+        const recorded = if (recovery) |recovered| recovered.model else null;
+        const same = if (recorded) |selection|
+            std.mem.eql(u8, selection.provider, settings.selected.provider) and std.mem.eql(u8, selection.id, settings.selected.model)
+        else
+            false;
+        if (!same) record(store.?, operation, settings) catch |err| return switch (err) {
+            error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => |shared| shared,
+            else => .{ .failed = .{ .message = "the journal rejected the model record", .exit = .storage } },
+        };
+    }
+    return .{ .ready = .{ .settings = settings, .recovery = recovery } };
+}
+
+/// Commits the `model` record that a later `--resume` restores.
+pub fn record(store: foo.session.Store, operation: foo.io.Context, settings: config.Effective) foo.session.Error!void {
+    _ = try store.commit_fn(store.context, operation, .{ .model = .{ .provider = settings.selected.provider, .id = settings.selected.model } });
+}
+
+const testing = std.testing;
+
+fn testNow(_: *anyopaque) u64 {
+    return 0;
+}
+
+test "select resolves the switch and names unknown or uncredentialed models" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancellation: foo.io.Cancellation = .{};
+    const operation: foo.io.Context = .{ .io = testing.io, .cancellation = &cancellation, .clock = .{ .context = &cancellation, .now_fn = testNow } };
+    const cwd = if (@import("builtin").os.tag == .windows) "C:\\fixture" else "/fixture";
+    const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json =
+        \\{"providers":{"local":{"family":"openai_chat","base_url":"https://local.invalid/v1","models":{"fixture":{},"other":{"name":"Other"}}}},"model":"local/fixture"}
+    } }};
+    var environment: std.process.Environ.Map = .init(a);
+    try environment.put("DEEPSEEK_API_KEY", "fixture");
+    const resolver: auth.Resolver = .{ .environment = &environment };
+    const launch: config.Input = .{ .cwd = cwd, .layers = &layers, .model_patch = .{ .selection = "other", .endpoint = "https://ignored.invalid/x" } };
+
+    const switched = try select(a, operation, launch, &resolver, "local/other", "local", .switched);
+    try testing.expectEqualStrings("other", switched.model.runtime.model.id);
+    try testing.expectEqualStrings("https://local.invalid/v1/chat/completions", switched.model.runtime.model.endpoint);
+    try testing.expectEqualStrings("local", switched.model.selected.provider);
+    const bare = try select(a, operation, launch, &resolver, "fixture", "local", .switched);
+    try testing.expectEqualStrings("fixture", bare.model.runtime.model.id);
+    const builtin = try select(a, operation, launch, &resolver, "deepseek/deepseek-flash", "local", .switched);
+    try testing.expectEqualStrings("deepseek-flash", builtin.model.runtime.model.id);
+    try testing.expectEqualStrings("deepseek", builtin.model.selected.provider);
+    // A built-in accepts any id with either rule, the same as `--model`.
+    try testing.expectEqualStrings("deepseek-next", (try select(a, operation, launch, &resolver, "deepseek/deepseek-next", "local", .switched)).model.runtime.model.id);
+
+    try testing.expectEqualStrings("unknown model nope/nope", (try select(a, operation, launch, &resolver, "nope/nope", "local", .switched)).failed.message);
+    try testing.expectEqualStrings("unknown model nope/fixture", (try select(a, operation, launch, &resolver, "fixture", "nope", .switched)).failed.message);
+    // A user provider lists its models: the switch rejects an unlisted id, `--model` and a
+    // recorded selection accept it.
+    try testing.expectEqualStrings("unknown model local/unlisted", (try select(a, operation, launch, &resolver, "local/unlisted", "local", .switched)).failed.message);
+    try testing.expectEqualStrings("unknown model local/unlisted", (try select(a, operation, launch, &resolver, "unlisted", "local", .switched)).failed.message);
+    const restored = (try select(a, operation, launch, &resolver, "local/unlisted", "local", .restored)).model;
+    try testing.expectEqualStrings("unlisted", restored.runtime.model.id);
+    // A restored selection keeps the invocation's explicit endpoint; a switch drops it.
+    try testing.expectEqualStrings("https://ignored.invalid/x", restored.runtime.model.endpoint);
+    // An id is one token.
+    try testing.expectEqualStrings("unknown model local/is a command", (try select(a, operation, launch, &resolver, "is a command", "local", .restored)).failed.message);
+    try testing.expectEqualStrings("unknown model local/a b", (try select(a, operation, launch, &resolver, "local/a b", "local", .restored)).failed.message);
+    const uncredentialed = (try select(a, operation, launch, &resolver, "xai/grok-5", "local", .switched)).failed;
+    try testing.expectEqualStrings("no credential for xai. Run foo auth login xai or set XAI_API_KEY", uncredentialed.message);
+    try testing.expectEqual(root.Exit.provider, uncredentialed.exit);
+}
+
+/// A scripted journal: the recovered selection in, the committed records out.
+const ScriptedStore = struct {
+    recovered: ?foo.session.ModelSelection,
+    committed: std.ArrayList(foo.session.ModelSelection) = .empty,
+    a: std.mem.Allocator,
+
+    fn interface(self: *ScriptedStore) foo.session.Store {
+        return .{ .context = self, .commit_fn = commit, .load_fn = load };
+    }
+
+    fn commit(raw: *anyopaque, _: foo.io.Context, entry: foo.session.Record) foo.session.Error!u64 {
+        const self: *ScriptedStore = @ptrCast(@alignCast(raw));
+        try self.committed.append(self.a, .{ .provider = try self.a.dupe(u8, entry.model.provider), .id = try self.a.dupe(u8, entry.model.id) });
+        return self.committed.items.len;
+    }
+
+    fn load(raw: *anyopaque, _: std.mem.Allocator, _: foo.io.Context) foo.session.Error!foo.session.Recovery {
+        const self: *ScriptedStore = @ptrCast(@alignCast(raw));
+        return .{ .messages = &.{}, .uncertain_call_ids = &.{}, .last_sequence = 1, .interrupted = false, .model = self.recovered };
+    }
+};
+
+test "prepare records the launch model, restores before checking the credential, and records an override" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancellation: foo.io.Cancellation = .{};
+    const operation: foo.io.Context = .{ .io = testing.io, .cancellation = &cancellation, .clock = .{ .context = &cancellation, .now_fn = testNow } };
+    const cwd = if (@import("builtin").os.tag == .windows) "C:\\fixture" else "/fixture";
+    const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json =
+        \\{"providers":{"local":{"family":"openai_chat","base_url":"https://local.invalid/v1","credential":{"environment":"LOCAL_KEY"},"models":{"fixture":{},"other":{}}},
+        \\"open":{"family":"openai_chat","base_url":"https://open.invalid/v1","credential":null,"models":{"free":{}}}},"model":"local/fixture"}
+    } }};
+    var environment: std.process.Environ.Map = .init(a);
+    const resolver: auth.Resolver = .{ .environment = &environment };
+    const launch: config.Input = .{ .cwd = cwd, .layers = &layers };
+    var diagnostic: ?config.Diagnostic = null;
+    const effective = try config.resolve(a, operation, launch, &diagnostic);
+
+    // Fresh: the launch model is journaled once the credential is present, and never without it.
+    var fresh: ScriptedStore = .{ .recovered = null, .a = a };
+    const refused = try prepare(a, operation, launch, &resolver, effective, fresh.interface(), .fresh);
+    try testing.expectEqualStrings("missing or invalid credential in environment variable LOCAL_KEY. Set LOCAL_KEY", refused.failed.message);
+    try testing.expectEqual(@as(usize, 0), fresh.committed.items.len);
+    try environment.put("LOCAL_KEY", "secret");
+    const started = try prepare(a, operation, launch, &resolver, effective, fresh.interface(), .fresh);
+    try testing.expectEqualStrings("fixture", started.ready.settings.runtime.model.id);
+    try testing.expectEqual(@as(usize, 1), fresh.committed.items.len);
+    try testing.expectEqualStrings("local", fresh.committed.items[0].provider);
+    try testing.expectEqualStrings("fixture", fresh.committed.items[0].id);
+    try testing.expectEqual(@as(usize, 0), (try prepare(a, operation, launch, &resolver, effective, null, .fresh)).ready.settings.prompt_files.len);
+
+    // Resume: the recorded model is restored first, so the launch model's missing key does not matter,
+    // and a selection the journal already holds is not recorded again.
+    _ = environment.swapRemove("LOCAL_KEY");
+    var resumed: ScriptedStore = .{ .recovered = .{ .provider = "open", .id = "free" }, .a = a };
+    const restored = try prepare(a, operation, launch, &resolver, effective, resumed.interface(), .@"resume");
+    try testing.expectEqualStrings("free", restored.ready.settings.runtime.model.id);
+    try testing.expectEqualStrings("open", restored.ready.settings.selected.provider);
+    try testing.expectEqualStrings("free", restored.ready.recovery.?.model.?.id);
+    try testing.expectEqual(@as(usize, 0), resumed.committed.items.len);
+
+    // Resume with `--model`: the override wins and is recorded, so the next plain resume keeps it.
+    var overriding = launch;
+    overriding.model_patch = .{ .selection = "local/other" };
+    const overridden = try config.resolve(a, operation, overriding, &diagnostic);
+    try environment.put("LOCAL_KEY", "secret");
+    const kept = try prepare(a, operation, overriding, &resolver, overridden, resumed.interface(), .@"resume");
+    try testing.expectEqualStrings("other", kept.ready.settings.runtime.model.id);
+    try testing.expectEqual(@as(usize, 1), resumed.committed.items.len);
+    try testing.expectEqualStrings("other", resumed.committed.items[0].id);
+
+    // Resume with `--credential-env` and no `--model`: the recorded model is restored and read
+    // with the invocation's credential, not the provider's default.
+    _ = environment.swapRemove("LOCAL_KEY");
+    try environment.put("MY_KEY", "secret");
+    var with_env = launch;
+    with_env.model_patch = .{ .credential_env = "MY_KEY" };
+    const env_effective = try config.resolve(a, operation, with_env, &diagnostic);
+    var recorded_local: ScriptedStore = .{ .recovered = .{ .provider = "local", .id = "other" }, .a = a };
+    const credentialed = try prepare(a, operation, with_env, &resolver, env_effective, recorded_local.interface(), .@"resume");
+    try testing.expectEqualStrings("other", credentialed.ready.settings.runtime.model.id);
+    try testing.expectEqualStrings("MY_KEY", credentialed.ready.settings.runtime.model.credential.environment);
+    try testing.expectEqual(@as(usize, 0), recorded_local.committed.items.len);
+
+    // A recorded model that can no longer be used fails in the switch's words.
+    _ = environment.swapRemove("LOCAL_KEY");
+    var locked: ScriptedStore = .{ .recovered = .{ .provider = "local", .id = "other" }, .a = a };
+    const failure = (try prepare(a, operation, launch, &resolver, effective, locked.interface(), .@"resume")).failed;
+    try testing.expectEqualStrings("missing or invalid credential in environment variable LOCAL_KEY. Set LOCAL_KEY", failure.message);
+    try testing.expectEqual(root.Exit.usage, failure.exit);
+    var unknown: ScriptedStore = .{ .recovered = .{ .provider = "nope", .id = "nope" }, .a = a };
+    try testing.expectEqualStrings("unknown model nope/nope", (try prepare(a, operation, launch, &resolver, effective, unknown.interface(), .@"resume")).failed.message);
+}
+
+test "prepare restores the recorded model when the launch has no selection" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancellation: foo.io.Cancellation = .{};
+    const operation: foo.io.Context = .{ .io = testing.io, .cancellation = &cancellation, .clock = .{ .context = &cancellation, .now_fn = testNow } };
+    const cwd = if (@import("builtin").os.tag == .windows) "C:\\fixture" else "/fixture";
+    // A custom provider, no `model`, and no built-in credential: only the journal can select.
+    const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json =
+        \\{"providers":{"local":{"family":"openai_chat","base_url":"https://local.invalid/v1","models":{"fixture":{}}}}}
+    } }};
+    var environment: std.process.Environ.Map = .init(a);
+    const resolver: auth.Resolver = .{ .environment = &environment };
+    const launch: config.Input = .{ .cwd = cwd, .layers = &layers, .model_optional = true };
+    var diagnostic: ?config.Diagnostic = null;
+    const effective = try config.resolve(a, operation, launch, &diagnostic);
+    try testing.expectEqualStrings("", effective.selected.provider);
+
+    var recorded: ScriptedStore = .{ .recovered = .{ .provider = "local", .id = "fixture" }, .a = a };
+    const restored = try prepare(a, operation, launch, &resolver, effective, recorded.interface(), .@"resume");
+    try testing.expectEqualStrings("fixture", restored.ready.settings.runtime.model.id);
+    try testing.expectEqualStrings("https://local.invalid/v1/chat/completions", restored.ready.settings.runtime.model.endpoint);
+    try testing.expectEqual(@as(usize, 0), recorded.committed.items.len);
+
+    // Nothing recorded: the fresh run's error, and no record is written.
+    var empty: ScriptedStore = .{ .recovered = null, .a = a };
+    const unselected = (try prepare(a, operation, launch, &resolver, effective, empty.interface(), .@"resume")).failed;
+    try testing.expectEqualStrings("config missing_value from defaults at model: no model selected and no provider has a credential. Run foo auth login PROVIDER or set \"model\" in config", unselected.message);
+    try testing.expectEqual(root.Exit.usage, unselected.exit);
+    try testing.expectEqual(@as(usize, 0), empty.committed.items.len);
 }

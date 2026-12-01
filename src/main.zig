@@ -119,11 +119,7 @@ fn otherFrontend(operation: foo.io.Context, app: *runtime.App, cwd: []const u8, 
             return cli.authFailure(allocator, operation, .{ .input = .stdin(), .output = .stdout(), .diagnostic = .stderr() }, app.authentication.store, failure);
         }
         if (diagnostic) |detail| {
-            var message: [1024]u8 = undefined;
-            report(operation.io, std.fmt.bufPrint(&message, "config {s} from {s} at {s}{s}{s}", .{
-                @tagName(detail.reason),                  @tagName(detail.source),  detail.path,
-                if (detail.message != null) ": " else "", detail.message orelse "",
-            }) catch "configuration is invalid");
+            report(operation.io, cli.describeDiagnostic(allocator, detail) catch "configuration is invalid");
         } else report(operation.io, @errorName(err));
         return switch (err) {
             error.InvalidConfiguration, error.InvalidJson, error.UnsupportedVersion => .usage,
@@ -142,7 +138,7 @@ fn otherFrontend(operation: foo.io.Context, app: *runtime.App, cwd: []const u8, 
             };
             break :mcp .success;
         },
-        .tui => runTui(app, operation, settings, command.session),
+        .tui => runTui(app, operation, command.config, settings, command.session),
         else => unreachable,
     };
 }
@@ -158,17 +154,20 @@ fn printMcp(operation: foo.io.Context, json: []const u8) foo.io.Error!void {
     }
 }
 
-fn runTui(app: *runtime.App, operation: foo.io.Context, settings: configuration.Effective, mode: cli.SessionMode) cli.Exit {
-    {
-        var check = std.heap.ArenaAllocator.init(app.allocator);
-        defer check.deinit();
-        if (cli.checkCredentials(check.allocator(), operation, .{ .input = .stdin(), .output = .stdout(), .diagnostic = .stderr() }, settings.runtime.model, &app.authentication)) |exit| return exit;
-    }
-    if (mode == .@"resume" and settings.launch.session.directory == null) {
+fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.Input, resolved: configuration.Effective, mode: cli.SessionMode) cli.Exit {
+    const streams: cli.Streams = .{ .input = .stdin(), .output = .stdout(), .diagnostic = .stderr() };
+    if (mode == .@"resume" and resolved.launch.session.directory == null) {
         report(operation.io, "--resume requires a configured session directory");
         return .usage;
     }
-    const session = runtime.Session.open(app, operation, settings, @fromBackingInt(1), .{}, switch (mode) {
+    // A fresh session that cannot start must not create a journal; a resume checks the restored
+    // model in `cli.models.prepare` instead.
+    if (mode == .fresh) {
+        var check = std.heap.ArenaAllocator.init(app.allocator);
+        defer check.deinit();
+        if (cli.checkCredentials(check.allocator(), operation, streams, resolved.runtime.model, &app.authentication)) |exit| return exit;
+    }
+    const session = runtime.Session.open(app, operation, resolved, @fromBackingInt(1), .{}, switch (mode) {
         .fresh => .fresh,
         .@"resume" => .@"resume",
     }) catch |err| {
@@ -181,23 +180,43 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, settings: configuration.
     defer session.closeAfter(operation);
     var arena = std.heap.ArenaAllocator.init(app.allocator);
     defer arena.deinit();
+    const store: ?foo.session.Store = if (session.local) |*local| local.store.interface() else null;
+    const prepared = switch (cli.models.prepare(arena.allocator(), operation, launch, &app.authentication, resolved, store, mode) catch |err| {
+        report(operation.io, @errorName(err));
+        return cli.Exit.fromError(err);
+    }) {
+        .failed => |failure| {
+            report(operation.io, failure.message);
+            return failure.exit;
+        },
+        .ready => |prepared| prepared,
+    };
+    const settings = prepared.settings;
+    session.switchModel(settings);
     var history: []const foo.provider.Message = &.{};
-    if (mode == .@"resume") {
-        const store = &session.local.?.store;
-        const recovery = store.load(arena.allocator(), operation) catch |err| {
-            report(operation.io, @errorName(err));
-            return switch (err) {
-                error.Cancelled => .cancelled,
-                error.DeadlineExceeded => .limit,
-                else => .storage,
-            };
-        };
+    if (prepared.recovery) |recovery| {
         if (recovery.uncertain_call_ids.len != 0) {
             report(operation.io, "unresolved tool effects");
             return .interrupted;
         }
-        history = recovery.messages;
+        history = foo.provider.convert(arena.allocator(), recovery.messages, settings.runtime.model) catch |err| {
+            report(operation.io, @errorName(err));
+            return cli.Exit.fromError(err);
+        };
     }
+    const config_directory = cli.arguments.userConfigDirectory(arena.allocator(), app.environ) catch |err| {
+        report(operation.io, @errorName(err));
+        return .host;
+    };
+    var switcher = runtime.ModelSwitcher.init(app, session, launch, config_directory, operation.io) catch |err| {
+        report(operation.io, @errorName(err));
+        return cli.Exit.fromError(err);
+    };
+    defer switcher.deinit();
+    const selected = std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ settings.selected.provider, settings.selected.model }) catch {
+        report(operation.io, "OutOfMemory");
+        return .host;
+    };
     const result = cli.waitForOperation(operation, tui.run, .{ app.allocator, operation, tui.Options{
         .runner = session.runner(),
         .input = .{
@@ -210,6 +229,8 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, settings: configuration.
         },
         .settings = settings.launch.tui,
         .environ = app.environ,
+        .selected = selected,
+        .models = switcher.interface(),
     } }) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);

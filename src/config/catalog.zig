@@ -340,7 +340,9 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
     const selected = try provider.models.getOrPut(state.a, chosen.value.model);
     if (!selected.found_existing) {
         // A built-in accepts any id, so a catalog refresh never breaks a working `model` line.
-        if (patch.selection == null and listed == null and !provider.builtin()) return state.fail("model", .invalid_value);
+        // `--model` may also name an ad hoc id under a user provider; a TUI switch may not.
+        const ad_hoc = patch.selection != null and patch.ad_hoc;
+        if (!ad_hoc and listed == null and !provider.builtin()) return state.fail("model", .invalid_value);
         selected.value_ptr.* = .{};
     }
 

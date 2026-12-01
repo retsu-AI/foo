@@ -74,7 +74,7 @@ const Fixture = struct {
             }) catch return error.SessionUnavailable;
             errdefer dir.close(operation.io);
             const storage = try allocator.create(LocalSession);
-            const identity = effective.runtime.model.id;
+            const identity = effective.runtime.cwd;
             const store = switch (mode) {
                 .fresh => journal.Store.create(allocator, operation.io, dir, identity, .{}),
                 .@"resume" => journal.Store.open(allocator, operation.io, dir, identity, .{}),
@@ -157,6 +157,16 @@ const Fixture = struct {
         }
         if (std.mem.eql(u8, prompt, "output-limit")) {
             return .{ .message = .{ .role = .assistant, .blocks = &.{} }, .stop = .output_limit };
+        }
+        if (std.mem.eql(u8, prompt, "which")) {
+            var replay_count: usize = 0;
+            for (request.messages) |message| for (message.blocks) |block| {
+                replay_count += @intFromBool(block == .replay);
+            };
+            const answer = try std.fmt.allocPrint(allocator, "model: {s}, {d} earlier messages, {d} replay blocks", .{ request.model.id, request.messages.len - 1, replay_count });
+            try sink.emit(operation, .{ .text = answer });
+            const blocks = try allocator.dupe(foo.provider.Block, &.{.{ .text = answer }});
+            return .{ .message = .{ .role = .assistant, .blocks = blocks }, .stop = .end_turn };
         }
         if (std.mem.eql(u8, prompt, "replay")) {
             const blocks = try allocator.dupe(foo.provider.Block, &.{

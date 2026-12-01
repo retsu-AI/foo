@@ -45,7 +45,8 @@ class Cli(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="foo-cli-")
         self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        # The journal identity is the resolved cwd, so a symlinked temp root (macOS /var) must not differ.
+        self.directory = Path(directory.name).resolve()
         self.profile = self.directory / "profile.json"
         self.marker = self.directory / "state"
         self.environment = {**os.environ, MARKER: str(self.marker), "FOO_CONFIG_DIR": str(self.directory / "user")}
@@ -475,13 +476,124 @@ class Cli(unittest.TestCase):
         resumed = self.run_cli("run", "--resume", "--prompt", "second", *self.options())
         self.assertEqual((resumed.returncode, resumed.stdout), (0, b"resumed: second\n"))
 
+    def journal_records(self, directory):
+        return [json.loads(row)["payload"]["record"] for row in (directory / "journal.jsonl").read_text().splitlines()]
+
+    def append_record(self, directory, record):
+        journal = directory / "journal.jsonl"
+        sequence = len(journal.read_text().splitlines()) + 1
+        payload = json.dumps({"sequence": sequence, "record": record}, separators=(",", ":")).encode()
+        with journal.open("ab") as file:
+            file.write(f'{{"crc32":"{zlib.crc32(payload):08x}","payload":'.encode() + payload + b"}\n")
+
+    def test_resume_restores_the_recorded_model_and_converts_history(self):
+        directory = self.directory / "journal"
+        directory.mkdir()
+        self.write_config(session={"directory": str(directory)}, provider={"models": {"fixture": {}, "later-layer": {}, "second": {}}})
+        first = self.run_cli("run", "--prompt", "replay", *self.options())
+        self.assertEqual((first.returncode, first.stdout), (0, b"visible\n"), first.stderr)
+        records = self.journal_records(directory)
+        self.assertEqual(records[0]["header"]["version"], 2)
+        # The launch model is journaled at creation, so a resume never falls back to the config default.
+        self.assertEqual(records[1], {"model": {"provider": "local", "id": "fixture"}})
+        same = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((same.returncode, same.stdout), (0, b"model: fixture, 2 earlier messages, 1 replay blocks\n"), same.stderr)
+        self.assertEqual([record for record in self.journal_records(directory) if "model" in record], [{"model": {"provider": "local", "id": "fixture"}}])
+        self.append_record(directory, {"model": {"provider": "local", "id": "second"}})
+        switched = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((switched.returncode, switched.stdout), (0, b"model: second, 4 earlier messages, 0 replay blocks\n"), switched.stderr)
+        flagged = self.run_cli("run", "--resume", "--prompt", "which", "--model", "local/later-layer", *self.options())
+        self.assertEqual((flagged.returncode, flagged.stdout), (0, b"model: later-layer, 6 earlier messages, 0 replay blocks\n"), flagged.stderr)
+        # The override is recorded, so the next plain resume keeps it.
+        self.assertEqual([record for record in self.journal_records(directory) if "model" in record][-1], {"model": {"provider": "local", "id": "later-layer"}})
+        kept = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((kept.returncode, kept.stdout), (0, b"model: later-layer, 8 earlier messages, 0 replay blocks\n"), kept.stderr)
+        fresh_config = self.directory / "fresh.json"
+        fresh_config.write_text(json.dumps({**json.loads(self.profile.read_text()), "model": "local/fixture"}), encoding="utf-8")
+        self.append_record(directory, {"model": {"provider": "zai", "id": "glm-5.3"}})
+        locked = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((locked.returncode, locked.stdout), (4, b""))
+        self.assertEqual(locked.stderr, b"foo: no credential for zai. Run foo auth login zai or set ZAI_API_KEY\n")
+        self.append_record(directory, {"model": {"provider": "nope", "id": "nope"}})
+        unknown = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((unknown.returncode, unknown.stdout), (2, b""))
+        self.assertEqual(unknown.stderr, b"foo: unknown model nope/nope\n")
+        legacy = directory / "journal.jsonl"
+        rows = legacy.read_text().splitlines()
+        header = json.loads(rows[0])["payload"]
+        header["record"]["header"]["version"] = 1
+        payload = json.dumps(header, separators=(",", ":")).encode()
+        rows[0] = f'{{"crc32":"{zlib.crc32(payload):08x}","payload":'.encode().decode() + payload.decode() + "}"
+        legacy.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        old = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((old.returncode, old.stdout), (5, b""))
+        self.assertIn(b"session is unavailable", old.stderr)
+
+    def test_launch_model_is_journaled_and_resume_checks_the_restored_credential(self):
+        directory = self.directory / "journal"
+        directory.mkdir()
+        self.write_config(
+            session={"directory": str(directory)},
+            providers={
+                "local": {"family": "openai_responses", "base_url": "https://example.invalid", "credential": {"environment": CREDENTIAL}, "models": {"fixture": {}}},
+                "open": {"family": "openai_responses", "base_url": "https://open.invalid", "credential": None, "models": {"free": {}}},
+            },
+        )
+        with_key = {**self.environment, CREDENTIAL: "fixture-secret"}
+        first = self.run_cli("run", "--prompt", "which", "--model", "open/free", *self.options())
+        self.assertEqual((first.returncode, first.stdout), (0, b"model: free, 0 earlier messages, 0 replay blocks\n"), first.stderr)
+        self.assertEqual(self.journal_records(directory)[1], {"model": {"provider": "open", "id": "free"}})
+        # The recorded model needs no credential, so the launch model's missing key is irrelevant.
+        resumed = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"model: free, 2 earlier messages, 0 replay blocks\n"), resumed.stderr)
+        self.assertEqual(len([record for record in self.journal_records(directory) if "model" in record]), 1)
+        # A recorded model whose credential is missing fails in the switch's words, after the restore.
+        self.append_record(directory, {"model": {"provider": "local", "id": "fixture"}})
+        locked = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((locked.returncode, locked.stdout), (2, b""))
+        self.assertEqual(locked.stderr, f"foo: missing or invalid credential in environment variable {CREDENTIAL}. Set {CREDENTIAL}\n".encode())
+        unlocked = self.run_cli("run", "--resume", "--prompt", "which", *self.options(), env=with_key)
+        self.assertEqual((unlocked.returncode, unlocked.stdout), (0, b"model: fixture, 4 earlier messages, 0 replay blocks\n"), unlocked.stderr)
+        # A fresh run that cannot start creates no journal.
+        other = self.directory / "other"
+        other.mkdir()
+        self.write_config(session={"directory": str(other)}, provider={"credential": {"environment": CREDENTIAL}})
+        refused = self.run_cli("run", "--prompt", "which", *self.options())
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_resume_restores_the_recorded_model_without_a_configured_default(self):
+        directory = self.directory / "journal"
+        directory.mkdir()
+        profile = json.loads(self.profile.read_text(encoding="utf-8"))
+        del profile["model"]
+        profile["session"] = {"directory": str(directory)}
+        self.profile.write_text(json.dumps(profile), encoding="utf-8")
+        unselected = b'foo: config missing_value from defaults at model: no model selected and no provider has a credential. Run foo auth login PROVIDER or set "model" in config\n'
+        fresh = self.run_cli("run", "--prompt", "which", *self.options())
+        self.assertEqual((fresh.returncode, fresh.stdout, fresh.stderr), (2, b"", unselected))
+        self.assertEqual(list(directory.iterdir()), [])
+        first = self.run_cli("run", "--prompt", "which", "--model", "local/fixture", *self.options())
+        self.assertEqual((first.returncode, first.stdout), (0, b"model: fixture, 0 earlier messages, 0 replay blocks\n"), first.stderr)
+        # The journal's model record is the selection, so the resume needs neither a configured
+        # default nor a built-in credential.
+        resumed = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"model: fixture, 2 earlier messages, 0 replay blocks\n"), resumed.stderr)
+        self.assertEqual(len([record for record in self.journal_records(directory) if "model" in record]), 1)
+        # A journal that records no model leaves nothing to restore: the fresh run's error, same exit.
+        journal = directory / "journal.jsonl"
+        journal.write_bytes(journal.read_bytes().splitlines(keepends=True)[0])
+        empty = self.run_cli("run", "--resume", "--prompt", "which", *self.options())
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (2, b"", unselected))
+        self.assertEqual(self.journal_records(directory)[1:], [])
+
     def test_resume_reports_unresolved_intent_before_provider_starts(self):
         directory = self.directory / "journal"
         directory.mkdir()
         self.write_config(session={"directory": str(directory)})
         call = {"id": "pending", "name": "mark", "arguments_json": "{}"}
         records = [
-            {"header": {"version": 1, "config_identity": "fixture"}},
+            {"header": {"version": 2, "config_identity": str(self.directory)}},
             {"message": {"role": "user", "blocks": [{"text": "first"}]}},
             {"message": {"role": "assistant", "blocks": [{"tool_call": call}]}},
             {"dispatch_intent": {"call": call, "declaration": {

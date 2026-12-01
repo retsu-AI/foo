@@ -163,6 +163,9 @@ pub fn parseWithDiscovery(
         .data = .{ .json = json },
     });
     input.model_patch.filter = models_command.provider;
+    // `foo models` lists providers without a selection; a resume takes its selection from the
+    // journal's model record, so the launch resolves without one until `cli.models.prepare` reads it.
+    input.model_optional = mode == .models or session == .@"resume";
     if (cwd_override) |path| {
         const patch_json = try std.json.Stringify.valueAlloc(a, .{ .cwd = path }, .{});
         if (patch_json.len > config.max_config_bytes) return error.LimitExceeded;
@@ -358,4 +361,22 @@ test "foo models takes PROVIDER anywhere among its flags" {
     const bare = try parse(a, &.{"models"}, "/cwd", null);
     try std.testing.expectEqual(null, bare.action.models.provider);
     try std.testing.expect(!bare.action.models.all);
+}
+
+test "a listing or a resume resolves without a selected model" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const []const u8{
+        &.{"models"},
+        &.{ "run", "--resume", "--prompt", "x" },
+        &.{ "rpc", "--resume" },
+        &.{ "tui", "--resume" },
+    }) |argv| try std.testing.expect((try parse(a, argv, "/cwd", null)).config.model_optional);
+    for ([_][]const []const u8{
+        &.{ "run", "--prompt", "x" },
+        &.{"rpc"},
+        &.{"tui"},
+        &.{ "config", "show" },
+    }) |argv| try std.testing.expect(!(try parse(a, argv, "/cwd", null)).config.model_optional);
 }

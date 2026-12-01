@@ -4,12 +4,14 @@ const events = @import("events.zig");
 const provider = @import("provider.zig");
 const tool = @import("tool.zig");
 
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 pub const NestedTool = struct {
     parent_call_id: []const u8,
     ordinal: u32,
     data: union(enum) { dispatch_intent: tool.Invocation, tool_result: tool.Result },
 };
+/// The selection behind the runs that follow, as `provider` and `id`.
+pub const ModelSelection = struct { provider: []const u8, id: []const u8 };
 
 pub const Record = union(enum) {
     header: struct { version: u32 = format_version, config_identity: []const u8 },
@@ -18,6 +20,8 @@ pub const Record = union(enum) {
     tool_result: tool.Result,
     nested_tool: NestedTool,
     finished: events.Outcome,
+    /// A model switch between runs. The last one is the recovered selection.
+    model: ModelSelection,
 };
 pub const Error = io.Error || error{ CommitFailed, CorruptHistory, UnsupportedVersion, WriterBusy };
 pub const Recovery = struct {
@@ -27,6 +31,8 @@ pub const Recovery = struct {
     uncertain_call_ids: []const []const u8,
     last_sequence: u64,
     interrupted: bool,
+    /// The last committed model record, if any.
+    model: ?ModelSelection = null,
 };
 pub const Store = struct {
     context: *anyopaque,
