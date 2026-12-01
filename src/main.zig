@@ -384,3 +384,7 @@ pub fn report(io: std.Io, message: []const u8) void {
     std.Io.File.stderr().writeStreamingAll(io, message) catch return;
     std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
 }
+
+test {
+    _ = runtime;
+}

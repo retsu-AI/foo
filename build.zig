@@ -112,6 +112,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const install_exe = b.addInstallArtifact(exe, .{});
+        integration.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
         if (native.guardian_install) |guardian| install_exe.step.dependOn(&guardian.step);
         b.getInstallStep().dependOn(&install_exe.step);
 

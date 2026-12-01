@@ -163,7 +163,8 @@ pub const Session = struct {
     authentication: auth.Resolver,
     provider: providers.Adapter,
     local: ?Local = null,
-    peers: ?[]Peer = null,
+    /// One per `settings.runtime.mcp_servers` entry, in order.
+    slots: []Slot,
     operation_ids: std.atomic.Value(u64) = .init(1),
 
     pub fn open(app: *App, operation: io.Context, effective: configuration.Effective, id: foo.events.SessionId, host: foo.host.Host, mode: OpenMode) (io.Error || error{SessionUnavailable})!*Session {
@@ -172,6 +173,9 @@ pub const Session = struct {
         cwd.close(operation.io);
         const self = try app.allocator.create(Session);
         errdefer app.allocator.destroy(self);
+        const slots = try app.allocator.alloc(Slot, effective.runtime.mcp_servers.len);
+        errdefer app.allocator.free(slots);
+        for (slots, effective.runtime.mcp_servers) |*slot, server| slot.* = .{ .server = server };
         self.* = .{
             .app = app,
             .id = id,
@@ -182,6 +186,7 @@ pub const Session = struct {
             .transport = try app.httpClient(operation),
             .authentication = app.authentication,
             .provider = undefined,
+            .slots = slots,
         };
         errdefer self.transport.deinit();
         self.authentication.http = self.transport.interface();
@@ -254,14 +259,12 @@ pub const Session = struct {
             local.store.deinit();
             local.dir.close(operation.io);
         }
-        if (self.peers) |peers| {
-            defer self.app.allocator.free(peers);
-            var failure: ?io.Error = null;
-            for (peers) |*peer| peer.deinit(operation) catch |err| {
-                failure = err;
-            };
-            if (failure) |err| return err;
-        }
+        defer self.app.allocator.free(self.slots);
+        var failure: ?io.Error = null;
+        for (self.slots) |*slot| slot.close(self.app.allocator, operation) catch |err| {
+            failure = err;
+        };
+        if (failure) |err| return err;
     }
 
     pub fn closeAfter(self: *Session, operation: io.Context) void {
@@ -373,11 +376,11 @@ pub const Session = struct {
             });
             try registries.append(scratch, local.?.interface());
         }
-        const peers: []Peer = if (remote_aliases.items.len == 0) &.{} else try self.openPeers(operation, remote_aliases.items);
+        const peers: []const *Peer = if (remote_aliases.items.len == 0) &.{} else try self.openPeers(scratch, operation, remote_aliases.items);
         const remote = try scratch.alloc(mcp.Registry, peers.len);
         var opened: usize = 0;
         defer for (remote[0..opened]) |*registry| registry.deinit();
-        for (peers, remote) |*peer, *registry| {
+        for (peers, remote) |peer, *registry| {
             registry.* = mcp.Registry.init(a, operation, &peer.client, .{
                 .enabled_aliases = selected,
                 .reserved_aliases = reserved.items,
@@ -399,34 +402,63 @@ pub const Session = struct {
         return (try self.app.engine.run(a, operation, turn, sink)).outcome;
     }
 
-    fn openPeers(self: *Session, operation: io.Context, aliases: []const []const u8) io.Error![]Peer {
-        if (self.peers) |peers| return peers;
-        const servers = self.settings.runtime.mcp_servers;
+    /// The open peer of every server that may supply one of `aliases`, opening those not open yet.
+    fn openPeers(self: *Session, scratch: alloc, operation: io.Context, aliases: []const []const u8) io.Error![]const *Peer {
+        var peers: std.ArrayList(*Peer) = .empty;
+        for (self.slots) |*slot| {
+            if (!suppliesTool(slot.server, aliases)) continue;
+            try peers.append(scratch, try self.connect(operation, slot));
+        }
+        if (peers.items.len == 0) return error.InvalidInput;
+        return peers.items;
+    }
+
+    fn connect(self: *Session, operation: io.Context, slot: *Slot) io.Error!*Peer {
+        if (slot.link == .open) return slot.link.open;
         const a = self.app.allocator;
-        var selected: usize = 0;
-        for (servers) |server| {
-            if (suppliesTool(server, aliases)) selected += 1;
-        }
-        if (selected == 0) return error.InvalidInput;
-        const peers = try a.alloc(Peer, selected);
-        errdefer a.free(peers);
-        var count: usize = 0;
-        errdefer {
-            const shield = operation.io.swapCancelProtection(.blocked);
-            defer _ = operation.io.swapCancelProtection(shield);
-            const token: io.Cancellation = .{};
-            const cleanup = cleanupContext(operation, &token, self.settings.launch.process.cleanup_ms);
-            for (peers[0..count]) |*peer| peer.deinit(cleanup) catch {};
-        }
-        for (servers) |server| {
-            if (!suppliesTool(server, aliases)) continue;
-            const peer = &peers[count];
-            const profile = try peer.open(self.app, operation, server, self.settings, self.launch_cwd);
-            count += 1;
-            if (profile.capabilities.tools_changed) try peer.watchTools(operation);
-        }
-        self.peers = peers;
-        return peers;
+        const peer = try a.create(Peer);
+        errdefer a.destroy(peer);
+        self.start(operation, slot.server, peer) catch |err| {
+            slot.link = if (err == error.Cancelled) .closed else .failed;
+            return err;
+        };
+        slot.link = .{ .open = peer };
+        return peer;
+    }
+
+    fn start(self: *Session, operation: io.Context, server: foo.config.McpServer, peer: *Peer) io.Error!void {
+        const profile = try peer.open(self.app, operation, server, self.settings, self.launch_cwd);
+        if (profile.capabilities.tools_changed) peer.watchTools(operation) catch |err| {
+            peer.closeAfter(operation, self.settings.launch.process.cleanup_ms) catch {};
+            return err;
+        };
+    }
+};
+
+pub const PeerState = enum { not_connected, connected, failed, disabled };
+
+/// A configured MCP server and its peer. The server borrows from the session's settings.
+const Slot = struct {
+    server: foo.config.McpServer,
+    link: union(enum) { closed, open: *Peer, failed, disabled } = .closed,
+
+    fn state(self: Slot) PeerState {
+        return switch (self.link) {
+            .closed => .not_connected,
+            .failed => .failed,
+            .disabled => .disabled,
+            .open => |peer| if (peer.client.profile != null and !peer.client.expired.load(.acquire)) .connected else .failed,
+        };
+    }
+
+    fn close(self: *Slot, a: alloc, operation: io.Context) io.Error!void {
+        const peer = switch (self.link) {
+            .open => |peer| peer,
+            else => return,
+        };
+        self.link = .closed;
+        defer a.destroy(peer);
+        try peer.deinit(operation);
     }
 };
 
@@ -952,3 +984,28 @@ pub const LoginView = struct {
         }
     };
 };
+
+test "a slot reports the state of its peer" {
+    const Wire = struct {
+        fn exchange(_: *anyopaque, _: alloc, _: io.Context, _: mcp.link.Request, _: ?mcp.link.Observer, _: *io.Delivery) mcp.link.Error!mcp.link.Reply {
+            return error.Unavailable;
+        }
+        fn shutdown(_: *anyopaque, _: io.Context) mcp.link.Error!void {}
+    };
+    var context: u8 = 0;
+    const server: foo.config.McpServer = .{ .id = "work", .transport = .{ .http = .{ .url = "https://work.invalid/mcp" } } };
+    var peer: Peer = .{
+        .app = undefined,
+        .client = try .init(.{ .context = &context, .exchange_fn = Wire.exchange, .shutdown_fn = Wire.shutdown }, .{ .server_id = server.id }),
+        .link = undefined,
+    };
+    try std.testing.expectEqual(PeerState.not_connected, (Slot{ .server = server }).state());
+    try std.testing.expectEqual(PeerState.failed, (Slot{ .server = server, .link = .failed }).state());
+    try std.testing.expectEqual(PeerState.disabled, (Slot{ .server = server, .link = .disabled }).state());
+    const open: Slot = .{ .server = server, .link = .{ .open = &peer } };
+    try std.testing.expectEqual(PeerState.failed, open.state());
+    peer.client.profile = .{ .revision = .@"2026-07-28", .capabilities = .{} };
+    try std.testing.expectEqual(PeerState.connected, open.state());
+    peer.client.expired.store(true, .release);
+    try std.testing.expectEqual(PeerState.failed, open.state());
+}
