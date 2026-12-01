@@ -127,6 +127,7 @@ const Ui = struct {
             },
             .literal => |bytes| try self.insert(bytes),
             .edit => |command| self.edit(command),
+            .favorite => {},
         }
     }
 
@@ -423,4 +424,8 @@ fn write(output: std.Io.File, operation: foo.io.Context, bytes: []const u8) foo.
         error.Canceled => return error.Cancelled,
         else => return error.IoFailure,
     };
+}
+
+test {
+    _ = keys;
 }

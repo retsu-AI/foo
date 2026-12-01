@@ -6,6 +6,8 @@ pub const Action = union(enum) {
     key: config.Key,
     literal: []const u8,
     edit: Edit,
+    /// Ctrl+F: toggle the favorite of the highlighted picker row.
+    favorite,
 };
 pub const Edit = enum { left, right, up, down, home, end, backspace, delete, page_up, page_down };
 
@@ -76,6 +78,10 @@ pub const Parser = struct {
                         0x05 => .end,
                         else => .backspace,
                     } });
+                },
+                0x06 => {
+                    try self.finishUtf(receiver);
+                    try receiver.input(.favorite);
                 },
                 '\t' => {
                     try self.finishUtf(receiver);
@@ -188,6 +194,7 @@ fn sequenceAction(final: u8, data: []const u8) ?Action {
                 13 => .@"ctrl+enter",
                 99 => .@"ctrl+c",
                 100 => .@"ctrl+d",
+                102 => return .favorite,
                 106 => .@"ctrl+j",
                 113 => .@"ctrl+q",
                 else => return null,
@@ -214,4 +221,27 @@ fn sequenceAction(final: u8, data: []const u8) ?Action {
         else => return null,
     };
     return .{ .edit = edit };
+}
+
+const Recorder = struct {
+    actions: std.ArrayList(Action) = .empty,
+    literals: std.ArrayList(u8) = .empty,
+
+    fn input(self: *Recorder, action: Action) !void {
+        try self.actions.append(std.testing.allocator, action);
+        if (action == .literal) try self.literals.appendSlice(std.testing.allocator, action.literal);
+    }
+};
+
+test "Ctrl+F is the favorite action as a control byte and as CSI-u" {
+    var recorder: Recorder = .{};
+    defer recorder.actions.deinit(std.testing.allocator);
+    defer recorder.literals.deinit(std.testing.allocator);
+    var parser: Parser = .{};
+    for ("\x06a\x1b[102;5u\x1b[102;1u") |byte| try parser.feed(byte, 0, &recorder);
+    try std.testing.expectEqual(@as(usize, 3), recorder.actions.items.len);
+    try std.testing.expectEqual(Action.favorite, recorder.actions.items[0]);
+    try std.testing.expect(recorder.actions.items[1] == .literal);
+    try std.testing.expectEqualStrings("a", recorder.literals.items);
+    try std.testing.expectEqual(Action.favorite, recorder.actions.items[2]);
 }
