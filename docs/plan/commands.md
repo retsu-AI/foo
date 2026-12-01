@@ -31,7 +31,7 @@ The host supplies each capability as a function-pointer interface on `tui.Option
 | `/thinking [level]` | level | refuse | a typed reasoning level on the model, patched per family, journaled | T02 |
 | `/mcp` | none | refuse | configured servers with connection state, and a peer control API for reconnect, enable, disable, and exposure | T02 |
 | `/reload` | none | refuse | re-resolve configuration and rebind the session | T02 |
-| `/copy` | none | allow | the last assistant message to the clipboard with OSC 52 | T02 |
+| `/copy` | none | allow | the last assistant message to the clipboard with OSC 52; terminals send no acknowledgement, so `copied` means the bytes were written | T02 |
 | `/new` | none | refuse | close the journal, create another, reset history | T03 |
 | `/sessions [name]`, `/resume [name]` | name or id | refuse | list journals by id and name, reopen one | T03 |
 | `/name [name]` | free text | allow | a name record in the journal | T03 |
