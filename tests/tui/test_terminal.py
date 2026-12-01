@@ -53,6 +53,13 @@ class NativeScenarios(unittest.TestCase):
             peer.expect(b"\x1b[?2004l")
             peer.expect(b"\x1b[?1049l")
 
+    def assertColored(self, peer, text, sgr, start):
+        """The last SGR before `text` is `sgr`. ConPTY may put cursor motion between them."""
+        offset = peer.expect(text, start=start)
+        before = peer.capture()[start:offset]
+        colors = re.findall(rb"\x1b\[([0-9;]*)m", before)
+        self.assertEqual(colors[-1:], [str(sgr).encode()], before[-200:])
+
     def submit(self, peer, prompt):
         start = peer.mark()
         peer.send(prompt + "\r")
@@ -412,11 +419,18 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("Tab completes, Enter runs, Esc dismisses", start=start)
         start = peer.mark()
         peer.send("\t")
-        peer.expect("> /model ", start=start)
+        # ConPTY drops a trailing space when it repaints, so the space shows once text follows it.
         screen = peer.expect_visible("Ready  fixture/fixture")
         self.assertNotIn("switch models", "\n".join(screen), screen)
         start = peer.mark()
-        peer.send("\r")
+        peer.send("x")
+        peer.expect_visible("> /model x")
+        start = self.submit(peer, "")
+        peer.expect("unknown model fixture/x", start=start)
+        peer.send("/mo")
+        peer.expect_visible("Tab completes")
+        start = peer.mark()
+        peer.send("\t\r")
         peer.expect("Pick a model", start=start)
         peer.send(b"\x1b")
         peer.expect("Ready  fixture/fixture", start=start)
@@ -884,10 +898,10 @@ class NativeScenarios(unittest.TestCase):
         start = self.submit(peer, "which")
         peer.expect("model: fixture at https://fixture.invalid", start=start)
         start = self.submit(peer, "/reload")
-        peer.expect("\x1b[36mconfiguration reloaded\x1b[0m", start=start)
+        self.assertColored(peer, "configuration reloaded", 36, start)
         start = self.submit(peer, "which")
         peer.expect("model: fixture at https://reloaded.invalid", start=start)
-        peer.expect("\x1b[36mCompleted  fixture/fixture", start=start)
+        self.assertColored(peer, "Completed  fixture/fixture", 36, start)
         start = self.submit(peer, "history")
         peer.expect("history: 2 previous prompts", start=start)
         self.quit(peer, b"\x11")
