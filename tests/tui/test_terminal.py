@@ -249,6 +249,160 @@ class NativeScenarios(unittest.TestCase):
         self.assertNotIn(b"\x1b", result.stdout)
         self.assertEqual(result.stderr, b"")
 
+    def rows(self, peer, start):
+        """Visible picker rows since `start`, in render order, as (provider/id, marked favorite)."""
+        return re.findall(rb"([>\s]) ([*\s]) (\S+/\S+)", peer.capture()[start:])
+
+    def test_tui_model_picker_filters_pins_favorites_and_switches(self):
+        peer = self.tui()
+        peer.expect("Ready  fixture/fixture")
+        start = self.submit(peer, "/model")
+        peer.expect("Pick a model", start=start)
+        peer.expect("fixture/fixture-mini", start=start)
+        peer.expect("other/big", start=start)
+        peer.expect("current", start=start)
+        self.assertIn(b"200K", peer.capture()[start:])
+        start = peer.mark()
+        peer.send("mini")
+        peer.expect("Model: mini", start=start)
+        peer.expect("> " + "  fixture/fixture-mini", start=start)
+        self.assertNotIn(b"other/big", peer.capture()[start:])
+        start = peer.mark()
+        peer.send(b"\x7f\x7f\x7f\x7f")
+        peer.expect("other/big", start=start)
+        start = peer.mark()
+        peer.send(b"\x1b[B\x1b[B")
+        peer.expect(">   other/big", start=start)
+        start = peer.mark()
+        peer.send(b"\x06")
+        peer.expect("> * other/big", start=start)
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            rows = self.rows(peer, start)
+            if rows and rows[0][2] == b"other/big" and rows[0][1] == b"*":
+                break
+            time.sleep(0.02)
+        else:
+            self.fail(f"the favorite did not pin to the top: {peer.capture()[start:]!r}")
+        start = peer.mark()
+        peer.send("\r")
+        peer.expect("model: other/big", start=start)
+        self.assertNotIn(b"Pick a model", peer.capture()[start:])
+        start = self.submit(peer, "which")
+        peer.expect("model: big at https://other.invalid, 0 replay blocks", start=start)
+        peer.expect("Completed  other/big", start=start)
+        self.quit(peer)
+
+    def test_tui_model_direct_switch_errors_and_busy(self):
+        peer = self.tui()
+        start = self.submit(peer, "/model nope/nope")
+        peer.expect("unknown model nope/nope  fixture/fixture", start=start)
+        start = self.submit(peer, "/model locked/any")
+        peer.expect("no credential for locked. Run foo auth login locked or set LOCKED_API_KEY", start=start)
+        start = self.submit(peer, "/model is a command")
+        peer.expect("usage: /model [PROVIDER/MODEL]  fixture/fixture", start=start)
+        peer.expect("> /model is a command", start=start)
+        self.assertNotIn(b"model: fixture/is a command", peer.capture()[start:])
+        peer.send(b"\x7f" * len("/model is a command"))
+        start = self.submit(peer, "/model fixture-mini")
+        peer.expect("model: fixture/fixture-mini", start=start)
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/model other/big")
+        peer.expect("busy  fixture/fixture-mini", start=start)
+        peer.expect("> /model other/big", start=start)
+        peer.send(b"\x03")
+        peer.expect("Cancelled  fixture/fixture-mini", start=start)
+        peer.send(b"\x7f" * len("/model other/big"))
+        start = self.submit(peer, "which")
+        peer.expect("model: fixture-mini at https://fixture.invalid", start=start)
+        self.quit(peer)
+
+    def test_tui_model_switch_converts_replay_history(self):
+        peer = self.tui()
+        start = self.submit(peer, "replay")
+        peer.expect("Completed", start=start)
+        start = self.submit(peer, "which")
+        peer.expect("1 replay blocks", start=start)
+        start = self.submit(peer, "/model other/big")
+        peer.expect("model: other/big", start=start)
+        start = self.submit(peer, "which")
+        peer.expect("model: big at https://other.invalid, 0 replay blocks", start=start)
+        self.quit(peer)
+
+    def test_tui_model_picker_escape_resize_and_malformed_favorites(self):
+        peer = self.tui("--many-models", "--favorites-malformed")
+        start = self.submit(peer, "/model")
+        peer.expect("Pick a model", start=start)
+        peer.send(b"\x06")
+        peer.expect("favorites file is malformed: /fixture/favorites.json", start=start)
+        before = peer.mark()
+        peer.send(b"\x1b[6~")
+        peer.expect("Generated", start=before)
+        before = peer.mark()
+        peer.resize(40, 6)
+        if not IS_WINDOWS:
+            peer.expect(b"\x1b[2J", start=before)
+        peer.expect("Model:", start=before)
+        peer.resize(80, 18)
+        peer.expect("Pick a model", start=before)
+        if not IS_WINDOWS:
+            peer.expect(b"\x1b[18;1H", start=before)
+        peer.send(b"\x1b")
+        # ConPTY repaints the picker after the resize, so judge Esc by the screen, not the bytes.
+        screen = peer.expect_visible("Ready  fixture/fixture")
+        self.assertNotIn("Pick a model", " ".join(screen), screen)
+        start = self.submit(peer, "which")
+        peer.expect("model: fixture at https://fixture.invalid", start=start)
+        self.quit(peer)
+
+    def test_tui_status_notice_wraps_and_drops_the_model_suffix_first(self):
+        sentence = "no credential for locked. Run foo auth login locked or set LOCKED_API_KEY"
+        for columns, rows in ((60, 18), (40, 10)):
+            with self.subTest(size=(columns, rows)):
+                peer = self.tui(columns=columns, rows=rows)
+                peer.expect("Ready  fixture/fixture")
+                self.submit(peer, "/model locked/any")
+                screen = peer.expect_visible(sentence)
+                joined = " ".join(line.strip() for line in screen if line.strip())
+                self.assertNotIn("LOCKED_API_KEY  fixture/fixture", joined, screen)
+                self.assertNotIn("Ready", joined, screen)
+                start = self.submit(peer, "/model")
+                peer.expect_visible("Esc closes")
+                peer.send(b"\x1b")
+                peer.expect("Ready  fixture/fixture", start=start)
+                self.quit(peer)
+
+    def test_tui_model_picker_with_nothing_ready_says_what_to_run(self):
+        peer = self.tui("--no-ready-models", columns=60, rows=10)
+        start = self.submit(peer, "/model")
+        peer.expect("Pick a model", start=start)
+        peer.expect("No model is ready. Run foo models --all", start=start)
+        peer.expect("provider needs", start=start)
+        self.assertNotIn(b"auth login", peer.capture()[start:])
+        peer.send(b"\x1b")
+        peer.expect("Ready  fixture/fixture", start=start)
+        self.quit(peer)
+
+    def test_tui_failed_favorite_save_is_not_shown_as_toggled(self):
+        peer = self.tui("--favorites-unwritable")
+        start = self.submit(peer, "/model")
+        peer.expect("other/big", start=start)
+        peer.send(b"\x1b[B\x1b[B")
+        peer.expect(">   other/big", start=start)
+        start = peer.mark()
+        peer.send(b"\x06")
+        peer.expect("could not write: /fixture/favorites.json", start=start)
+        self.assertNotIn(b"> * other/big", peer.capture()[start:])
+        peer.send(b"\x1b")
+        self.quit(peer)
+
+    def test_tui_without_models_reports_unavailable(self):
+        peer = self.tui("--no-models")
+        start = self.submit(peer, "/model")
+        peer.expect("model switching is unavailable", start=start)
+        self.quit(peer)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
