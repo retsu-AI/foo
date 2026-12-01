@@ -871,6 +871,13 @@ class NativeScenarios(unittest.TestCase):
         start = self.submit(peer, "/mcp")
         peer.expect("MCP is unavailable", start=start)
         self.quit(peer)
+        peer = self.tui("--no-mcp-servers")
+        start = self.submit(peer, "/mcp")
+        peer.expect("no MCP servers configured", start=start)
+        start = self.submit(peer, "next")
+        peer.expect("answer: next", start=start)
+        self.assertNotIn(b"/mcpnext", peer.capture()[start:])
+        self.quit(peer)
 
     def test_tui_reload_rebinds_keys_colors_and_the_model(self):
         peer = self.tui()

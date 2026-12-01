@@ -734,11 +734,14 @@ const Ui = struct {
         const host = self.options.mcp orelse return self.warn("MCP is unavailable");
         if (argument.len == 0) {
             const servers = try host.list_fn(host.context, self.operation);
-            if (servers.len == 0) return self.warn("no MCP servers configured");
+            self.clearEditor();
+            if (servers.len == 0) {
+                self.notice = .{ .text = "no MCP servers configured", .failed = false };
+                return;
+            }
             var out: std.Io.Writer.Allocating = .init(self.allocator);
             defer out.deinit();
             writeMcp(&out.writer, servers) catch return error.OutOfMemory;
-            self.clearEditor();
             return self.hostText(out.written());
         }
         const pair = tokens(argument).?;

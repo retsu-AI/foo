@@ -81,6 +81,8 @@ pub fn main(init: std.process.Init) !void {
             reloads.fails = true;
         } else if (std.mem.eql(u8, argument, "--no-mcp")) {
             options.mcp = null;
+        } else if (std.mem.eql(u8, argument, "--no-mcp-servers")) {
+            servers.none = true;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
             options.auth = null;
         } else if (std.mem.eql(u8, argument, "--no-login")) {
@@ -487,6 +489,7 @@ const Thinking = struct {
 
 /// A scripted `tui.Mcp`: two servers that connect on reconnect, except `broken`, which fails.
 const Servers = struct {
+    none: bool = false,
     rows: [3]tui.McpServer = .{
         .{ .id = "pipe", .transport = .stdio, .state = .not_connected },
         .{ .id = "web", .transport = .http, .state = .not_connected },
@@ -500,7 +503,7 @@ const Servers = struct {
     fn list(raw: *anyopaque, operation: foo.io.Context) foo.io.Error![]const tui.McpServer {
         const self: *Servers = @ptrCast(@alignCast(raw));
         try operation.check();
-        return &self.rows;
+        return if (self.none) &.{} else &self.rows;
     }
 
     fn control(raw: *anyopaque, operation: foo.io.Context, id: []const u8, action: tui.McpAction) foo.io.Error!?tui.McpState {
