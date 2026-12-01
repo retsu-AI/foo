@@ -469,6 +469,40 @@ test "completed message copy releases its arena on every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, copyUnderAllocationFailure, .{});
 }
 
+test "conversion for another model drops incompatible replay and emptied messages only" {
+    const other: foo.config.Model = .{ .family = .anthropic_messages, .endpoint = "https://other.invalid", .id = "other" };
+    const same: foo.provider.Replay = .{ .family = model.family, .endpoint = model.endpoint, .model = model.id, .bytes = "same" };
+    const foreign: foo.provider.Replay = .{ .family = other.family, .endpoint = other.endpoint, .model = other.id, .bytes = "foreign" };
+    const call: foo.provider.ToolCall = .{ .id = "c1", .name = "echo", .arguments_json = "{}" };
+    const history = [_]foo.provider.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "hello" }} },
+        .{ .role = .assistant, .blocks = &.{ .{ .replay = same }, .{ .text = "reply" }, .{ .tool_call = call } } },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .content = "out", .is_error = false } }} },
+        .{ .role = .assistant, .blocks = &.{.{ .replay = same }} },
+        .{ .role = .assistant, .blocks = &.{ .{ .replay = foreign }, .{ .reasoning = .{ .text = "r" } } } },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const converted = try foo.provider.convert(a, &history, other);
+    try std.testing.expectEqual(@as(usize, 4), converted.len);
+    try std.testing.expectEqualStrings("hello", converted[0].blocks[0].text);
+    try std.testing.expectEqual(@as(usize, 2), converted[1].blocks.len);
+    try std.testing.expectEqualStrings("reply", converted[1].blocks[0].text);
+    try std.testing.expectEqualStrings("c1", converted[1].blocks[1].tool_call.id);
+    try std.testing.expectEqual(foo.provider.Role.tool, converted[2].role);
+    try std.testing.expectEqual(@as(usize, 2), converted[3].blocks.len);
+    try std.testing.expectEqualStrings("foreign", converted[3].blocks[0].replay.bytes);
+
+    const unchanged = try foo.provider.convert(a, &history, model);
+    try std.testing.expectEqual(@as(usize, 5), unchanged.len);
+    try std.testing.expectEqual(@as(usize, 3), unchanged[1].blocks.len);
+    try std.testing.expectEqualStrings("same", unchanged[3].blocks[0].replay.bytes);
+    try std.testing.expectEqual(@as(usize, 1), unchanged[4].blocks.len);
+    try std.testing.expect(unchanged[4].blocks[0] == .reasoning);
+    try std.testing.expectEqual(@as(usize, 0), (try foo.provider.convert(a, &.{}, model)).len);
+}
+
 test "duplex child keeps diagnostics separate and cleanup survives run cancellation" {
     var input: [16]u8 = undefined;
     var process: support.Process = .{
