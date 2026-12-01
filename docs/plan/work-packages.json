@@ -904,11 +904,184 @@
         "Checked plan section in docs/plan/usability.md with evidence per box.",
         "Swarm verdict at the exact head SHA, base and head SHAs recorded."
       ],
-      "status": "in_progress",
+      "status": "complete",
       "linear": {
         "id": "ENG-1549",
         "uuid": "9f612151-6764-4f02-8448-d989dc30b52e",
         "url": "https://linear.app/retsu-ai/issue/ENG-1549/u08-list-models-and-switch-them-in-the-tui"
+      }
+    },
+    {
+      "id": "T01",
+      "title": "Command registry and host-free TUI commands",
+      "owner": "tui-agent",
+      "dependencies": [
+        "U08"
+      ],
+      "paths": [
+        "src/tui/**",
+        "tests/tui/**",
+        "src/contracts/runtime/session.zig",
+        "src/main.zig"
+      ],
+      "contracts_consumed": [
+        "src/contracts/**"
+      ],
+      "deliverables": [
+        "Replace modelCommand in src/tui/root.zig with one command registry: a Command enum, a table of name, aliases, usage line, and busy rule, and one parser that returns the command and the rest of the line. /model keeps its three outcomes. /modelx and say /model stay prompts.",
+        "Add host text to the transcript pane. view.Log gains an entry kind for text the TUI writes itself, rendered in the muted color, never sent to the model, never journaled.",
+        "/quit and /exit set Ui.quit. /hotkeys writes the configured keys, the fixed keys, and the command registry with usage lines to the transcript pane.",
+        "/config writes the redacted effective configuration through a new Options.config interface whose host side calls config.effectiveJson on Session.settings. Read-only.",
+        "/logout <provider> calls auth.Store.remove through a new Options.auth interface. Without an argument it writes the foo auth list rows to the transcript pane."
+      ],
+      "acceptance": [
+        "Each command refuses or runs while a run is active per the Busy column in docs/plan/commands.md, with the status row sentence busy for a refusal.",
+        "tests/tui/probe.zig scripts the config and auth interfaces, tests/tui/test_terminal.py drives each command through a PTY, and the parser unit tests cover aliases, the path case, and usage.",
+        "Text captures of every command in the real binary with the committed .foo/config.json."
+      ],
+      "handoff": [
+        "Registry shape and the host-text path documented in src/tui/README.md.",
+        "Swarm verdict at the exact head SHA, base and head SHAs recorded."
+      ],
+      "status": "planned",
+      "linear": {
+        "id": "ENG-1588",
+        "uuid": "f09bf740-a250-40f7-bf28-cb72e17c5388",
+        "url": "https://linear.app/retsu-ai/issue/ENG-1588/t01-command-registry-and-host-free-tui-commands"
+      }
+    },
+    {
+      "id": "T02",
+      "title": "Login, thinking, MCP, reload, and copy in the TUI",
+      "owner": "tui-agent",
+      "dependencies": [
+        "T01",
+        "U04",
+        "U06"
+      ],
+      "paths": [
+        "src/tui/**",
+        "tests/tui/**",
+        "src/contracts/runtime/session.zig",
+        "src/contracts/config.zig",
+        "src/contracts/session.zig",
+        "src/config/**",
+        "src/providers/request.zig",
+        "src/platform/terminal/**",
+        "tests/config/**",
+        "tests/providers/**"
+      ],
+      "contracts_consumed": [
+        "src/contracts/**"
+      ],
+      "deliverables": [
+        "/login <provider>. An API key provider puts the editor into a hidden-input mode, then auth.Store.put. An OAuth provider runs its flow on io.concurrent as runtime.Run does, with a TUI auth.Prompt that writes the URL or device code to the transcript pane and a waiting for login status. Without an argument it lists providers and their login methods.",
+        "/thinking <level>. A typed reasoning field on foo.config.Model with the levels the three families accept, a per-family patch into options_json in src/providers/request.zig, a --thinking flag and foo.json field, and an additive journal record so --resume restores it. Without an argument it prints the current level.",
+        "/mcp. Lists settings.runtime.mcp_servers with the connection state of each Session peer. A Peer control API on Session for reconnect, enable, disable, and exposure. Sign-in stays out until MCP OAuth is supported.",
+        "/reload. Reruns config.resolve against the launch Input and rebinds Session.settings. Closes and reopens MCP peers, which borrow the old settings, or refuses while a peer is open.",
+        "/copy. Writes the last committed assistant message from Ui.history.messages with OSC 52 from src/platform/terminal/. The status row says copied only when the write succeeded."
+      ],
+      "acceptance": [
+        "foo auth list shows the entry /login stored, and the next run uses it without a restart.",
+        "/thinking high changes the next request body for each family per tests/providers fixtures, and foo tui --resume restores the level.",
+        "/mcp before the first tool run shows every configured server as not connected, and after one shows connected.",
+        "PTY tests cover each command's busy rule and failure sentence."
+      ],
+      "handoff": [
+        "Reasoning field documented in src/config/README.md and src/providers/README.md.",
+        "Swarm verdict at the exact head SHA, base and head SHAs recorded."
+      ],
+      "status": "planned",
+      "linear": {
+        "id": "ENG-1589",
+        "uuid": "bce529ba-d349-4d2f-8d24-66287dbbf7bc",
+        "url": "https://linear.app/retsu-ai/issue/ENG-1589/t02-login-thinking-mcp-reload-and-copy-in-the-tui"
+      }
+    },
+    {
+      "id": "T03",
+      "title": "Session layout and session commands in the TUI",
+      "owner": "session-agent",
+      "dependencies": [
+        "T02"
+      ],
+      "paths": [
+        "src/session/**",
+        "src/contracts/session.zig",
+        "src/contracts/runtime/session.zig",
+        "src/cli/**",
+        "src/tui/**",
+        "tests/session/**",
+        "tests/cli/**",
+        "tests/tui/**"
+      ],
+      "contracts_consumed": [
+        "src/contracts/**"
+      ],
+      "deliverables": [
+        "One journal per subdirectory of session.directory, named by a durable id carried in the header record, as ACP editor mode already does with acp-<32 hex>. A name record. A listing that reads each header. --resume takes an optional id or name.",
+        "/new closes the current journal, creates one in a new subdirectory, resets History and view.Log, and keeps the model selection.",
+        "/sessions [name] and /resume [name] list the journals with id, name, last activity, and model in a picker generalized from view.PickerView. Enter reopens the chosen journal through the .resume path and converts its history for the current model.",
+        "/name [name] commits a name record. Without an argument it prints the current name.",
+        "/fork copies the records up to a chosen user message into a new journal with a new id and a forked_from header field, then resumes it.",
+        "/export [path] copies journal.jsonl to the path, or renders the messages as one self-contained HTML file when the path ends in .html. /import <path> reads a foo journal, keeps its id and cwd, and copies it under the session directory. A file without the CRC frame is rejected with the line number."
+      ],
+      "acceptance": [
+        "A fresh foo tui in a directory with an existing journal starts a new session instead of failing with AlreadyExists.",
+        "foo tui --resume <id> and /resume <name> restore the named session, and /fork then /sessions shows both with the fork's parent.",
+        "/export and /import round-trip a journal with an identical record sequence.",
+        "Journal format tests cover the id and name records, and PTY tests cover the picker."
+      ],
+      "handoff": [
+        "Layout and record additions documented in src/session/README.md.",
+        "Swarm verdict at the exact head SHA, base and head SHAs recorded."
+      ],
+      "status": "planned",
+      "linear": {
+        "id": "ENG-1590",
+        "uuid": "8a688a2c-ae63-4be7-9ea3-9359bbda5914",
+        "url": "https://linear.app/retsu-ai/issue/ENG-1590/t03-session-layout-and-session-commands-in-the-tui"
+      }
+    },
+    {
+      "id": "T04",
+      "title": "Compaction, trust, and session lineage decisions",
+      "owner": "integrator",
+      "dependencies": [
+        "T03",
+        "U04"
+      ],
+      "paths": [
+        "docs/adr/**",
+        "src/tui/**",
+        "src/contracts/host.zig",
+        "src/contracts/runtime/session.zig",
+        "src/tools/**",
+        "tests/tui/**",
+        "tests/tools/**"
+      ],
+      "contracts_consumed": [
+        "src/contracts/**"
+      ],
+      "deliverables": [
+        "An ADR per decision before code. /compact: a host-owned summarization pass through RequestPreparation that replaces the in-memory messages and journals the summary, with the choice between a message record and a new record kind. /trust: once U04 loads .foo/config.json without a flag, whether anything remains to save, or whether /trust is the tool permission prompt the TUI lacks because runTui passes host = .{}. /tree and /timeline: whether forked_from lineage from T03 is shown, given docs/architecture.md rules out a tree navigation model.",
+        "The commands the ADRs accept, built on T03's session layout.",
+        "A TUI PermissionHandler if the trust ADR chooses it, so permissions: ask prompts in the status row instead of being rejected."
+      ],
+      "acceptance": [
+        "Each ADR is merged before its command's code.",
+        "/compact replaces the context, the next request carries the summary, and --resume sees the compacted history.",
+        "A rejected command prints a one-line reason naming the ADR."
+      ],
+      "handoff": [
+        "ADR numbers and the accepted command set.",
+        "Swarm verdict at the exact head SHA, base and head SHAs recorded."
+      ],
+      "status": "planned",
+      "linear": {
+        "id": "ENG-1591",
+        "uuid": "a7c99d75-9dd6-4f54-a386-4a4c0502b231",
+        "url": "https://linear.app/retsu-ai/issue/ENG-1591/t04-compaction-trust-and-session-lineage-decisions"
       }
     }
   ],

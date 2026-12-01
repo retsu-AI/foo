@@ -63,6 +63,7 @@ Use one Zig package and one executable. Directories organize ownership; they do 
 | F09 | `src/config/**` | JSON parsing, validation, explicit precedence, redaction | Runtime execution or implicit project discovery |
 | F10 | `src/cli/**` | Arguments, text/JSONL output and process input controls | Provider, tool, or loop logic |
 | F11 | `src/tui/**`, `src/platform/terminal/**` | Input, transcript viewport, status and terminal lifecycle | Product state or background scheduling |
+| T01–T04 | `src/tui/**`, `src/contracts/runtime/session.zig` | Slash command registry, host text in the transcript, and the host interfaces each command calls | Credentials, configuration layers, or journal files read from the `tui` module |
 | F00/F12 integrator | `src/main.zig`, `src/lib.zig`, `build.zig`, `build.zig.zon`, `.github/**` | Public exports, composition, build and release qualification | Leaf implementation logic |
 
 Concrete implementations depend on contracts. Core receives implementations through the declared interfaces; it does not import CLI, TUI, MCP, ACP, configuration parsing, or concrete provider modules. A wire primitive is shared only when framing or parsing actually matches. Do not merge MCP and ACP into a configurable protocol framework merely because both use JSON-RPC.
@@ -216,6 +217,8 @@ Text mode writes useful response text to stdout and diagnostics to stderr. JSONL
 The initial control interface accepts a prompt when idle and cancellation while running. A second prompt while busy returns `busy`; it is not queued or turned into steering. EOF and broken-pipe behavior are documented and tested. Sequential sessions remain the host's explicit choice. Tool permission requests, when configured and supported by the frontend, follow the protocol document; a headless mode never waits for an unavailable human indefinitely.
 
 The TUI has a transcript viewport, a multiline input editor, tool progress, and a compact status line. It supports resize, scrolling, paste, cancellation and reliable terminal restoration. Use one state projection over core events; the TUI must not assemble a different model transcript. Render only changes and coalesce rapid deltas while preserving input responsiveness. Provide plain output when terminal capabilities are insufficient.
+
+Slash commands are the TUI's control interface. A line whose first token is `/` and a registered name is a command, parsed by one registry and dispatched from one point before the prompt path. Each command names its argument, its rule while a run is active, and the host interface it calls. The host supplies every capability as a function-pointer interface on the TUI options, so the `tui` module reads no credentials, configuration layers, or journal files. Text a command produces for the user goes to the transcript as host text that is never sent to the model and never journaled. [The command registry](plan/commands.md) lists the set.
 
 Syntax highlighting grammars, images in terminal cells, mouse-driven layouts, agent lanes, session fleets, themes with arbitrary scripts, desktop integration and a general widget framework are outside the first release. Unicode width, basic key bindings and terminal behavior still require a tested implementation; removing a dependency is not a reason to mishandle ordinary text.
 
