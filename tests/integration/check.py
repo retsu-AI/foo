@@ -870,6 +870,9 @@ class Production(unittest.TestCase):
         peer.expect("Completed  local/second", start=start)
         peer.send("/mcp\r")
         peer.expect_visible("pipe  stdio  connected")
+        start = peer.mark()
+        peer.send("/thinking high\r")
+        peer.expect("thinking set to high", start=start)
 
         self.config(mcp_servers=[server], enabled_tools=[], permissions="allow",
                     provider={**models, "headers": [{"name": "X-Reloaded", "value": "yes"}]},
@@ -885,6 +888,7 @@ class Production(unittest.TestCase):
         peer.expect_visible("Completed  local/second")
         request = self.provider_requests()[-1]
         self.assertEqual((request["model"], request.get("tools", [])), ("second", []))
+        self.assertEqual(request.get("reasoning_effort"), "high")
         self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
 
         journal = self.directory / "journal"

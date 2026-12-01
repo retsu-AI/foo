@@ -930,11 +930,10 @@ pub const Reloader = struct {
         const a = scratch.allocator();
         const current = session.settings;
         const text = try std.mem.concat(a, u8, &.{ current.selected.provider, "/", current.selected.model });
-        var next = switch (try cli.models.select(a, operation, switcher.launch, &switcher.app.authentication, text, current.selected.provider, switcher.rule)) {
+        const next = switch (try cli.models.select(a, operation, switcher.launch, &switcher.app.authentication, text, current.selected.provider, switcher.rule)) {
             .failed => |failure| return self.fail(failure.message),
             .model => |resolved| resolved,
         };
-        keepSessionChoices(&next, current);
         if (try session.rebind(operation, next)) |refusal| return self.fail(refusal);
         std.mem.swap(std.heap.ArenaAllocator, &self.retained, &scratch);
         return .{ .settings = .{ .runtime = next.runtime, .tui = next.launch.tui, .provider = next.selected.provider, .id = next.selected.model } };
@@ -943,13 +942,6 @@ pub const Reloader = struct {
     fn fail(self: *Reloader, sentence: []const u8) io.Error!tui.Reloaded {
         _ = self.message.reset(.retain_capacity);
         return .{ .failed = try self.message.allocator().dupe(u8, sentence) };
-    }
-
-    /// What the session chose that the files do not say. The model comes back through
-    /// `cli.models.select` already; a reasoning level set with `/thinking` is copied here.
-    fn keepSessionChoices(next: *configuration.Effective, current: configuration.Effective) void {
-        _ = next;
-        _ = current;
     }
 };
 
