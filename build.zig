@@ -158,6 +158,7 @@ pub fn build(b: *std.Build) void {
     cli_suite.dependOn(cli_unit);
     const tui_tests = pythonSuite(b, "tests/tui/run.py", optimize);
     tui_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tui })).step);
+    tui_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = terminal })).step);
     const modules = [_]struct { name: []const u8, step: *std.Build.Step }{
         .{ .name = "contracts", .step = &run_tests.step },
         .{ .name = "transport", .step = transport_test },

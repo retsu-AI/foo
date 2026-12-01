@@ -1,6 +1,7 @@
 """Acceptance tests driven through real PTYs and redirected stdio."""
 
 import argparse
+import base64
 import os
 from pathlib import Path
 import re
@@ -437,7 +438,7 @@ class NativeScenarios(unittest.TestCase):
         peer.send("/")
         screen = peer.expect_visible("Tab completes")
         joined = "\n".join(screen)
-        for usage in ("> /model [PROVIDER/MODEL]", "  /quit", "  /hotkeys", "  /config", "  /logout [PROVIDER]"):
+        for usage in ("> /model [PROVIDER/MODEL]", "  /quit", "  /hotkeys", "  /config", "  /logout [PROVIDER]", "  /login [PROVIDER]", "  /copy"):
             self.assertIn(usage, joined, screen)
         start = peer.mark()
         peer.send(b"\x1b[B")
@@ -596,6 +597,31 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("> fixture", start=start)
         peer.expect("xxxxxxxx", start=start)
         peer.send(b"\x1b")
+        self.quit(peer)
+
+    def test_tui_copy_writes_the_last_answer_with_osc_52(self):
+        peer = self.tui()
+        start = self.submit(peer, "/copy")
+        peer.expect("nothing to copy  fixture/fixture", start=start)
+        peer.expect("> /copy", start=start)
+        self.assertNotIn(b"\x1b]52;", peer.capture())
+        peer.send(b"\x7f" * len("/copy"))
+        start = self.submit(peer, "copy 界")
+        peer.expect("answer: copy 界", start=start)
+        peer.expect("Completed", start=start)
+        start = self.submit(peer, "/copy")
+        offset = peer.expect(b"\x1b]52;c;" + base64.b64encode("answer: copy 界".encode()) + b"\x07", start=start)
+        peer.expect("copied", start=offset)
+        start = self.submit(peer, "/copy now")
+        peer.expect("usage: /copy", start=start)
+        peer.send(b"\x7f" * len("/copy now"))
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/copy")
+        offset = peer.expect(b"\x1b]52;c;" + base64.b64encode("answer: copy 界".encode()) + b"\x07", start=start)
+        peer.expect("copied", start=offset)
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
         self.quit(peer)
 
     def test_tui_logout_picker_with_nothing_stored_and_without_auth(self):

@@ -277,9 +277,12 @@ pub const Login = struct {
 };
 
 pub const Writer = struct {
-    queue: std.Io.Queue([]const u8) = undefined,
-    buffer: [1][]const u8 = undefined,
-    status: std.atomic.Value(enum(u8) { idle, pending, failed }) = .init(.idle),
+    queue: std.Io.Queue(Write) = undefined,
+    buffer: [1]Write = undefined,
+    /// `rejected`: the terminal did not take the last clipboard write. The frames still work.
+    status: std.atomic.Value(enum(u8) { idle, pending, failed, rejected }) = .init(.idle),
+
+    const Write = struct { bytes: []const u8, clipboard: bool };
 
     pub fn start(self: *Writer, io: std.Io, native: *terminal.Terminal) foo.io.Error!std.Io.Future(void) {
         self.queue = .init(&self.buffer);
@@ -287,14 +290,27 @@ pub const Writer = struct {
     }
 
     pub fn send(self: *Writer, io: std.Io, bytes: []const u8) void {
+        self.put(io, .{ .bytes = bytes, .clipboard = false });
+    }
+
+    pub fn sendClipboard(self: *Writer, io: std.Io, bytes: []const u8) void {
+        self.put(io, .{ .bytes = bytes, .clipboard = true });
+    }
+
+    fn put(self: *Writer, io: std.Io, write: Write) void {
         self.status.store(.pending, .release);
-        self.queue.putOneUncancelable(io, bytes) catch unreachable;
+        self.queue.putOneUncancelable(io, write) catch unreachable;
     }
 
     fn work(self: *Writer, io: std.Io, native: *terminal.Terminal) void {
         while (true) {
-            const frame = self.queue.getOne(io) catch return;
-            native.write(frame) catch {
+            const write = self.queue.getOne(io) catch return;
+            native.write(write.bytes) catch {
+                // CAN ends the cut-off sequence so the terminal draws the next frame.
+                if (write.clipboard) if (native.write("\x18")) {
+                    self.status.store(.rejected, .release);
+                    continue;
+                } else |_| {};
                 self.status.store(.failed, .release);
                 return;
             };

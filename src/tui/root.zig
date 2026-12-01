@@ -97,7 +97,7 @@ pub const Options = struct {
 const selected_capacity = 256;
 const secret_capacity = 16 * 1024;
 
-const Command = enum { model, quit, hotkeys, config, logout, login };
+const Command = enum { model, quit, hotkeys, config, logout, login, copy };
 
 const Spec = struct {
     command: Command,
@@ -124,6 +124,7 @@ const commands = [_]Spec{
     .{ .command = .config, .names = &.{"/config"}, .usage = "/config", .summary = "show the effective configuration, secrets redacted", .busy = .allow, .argument = .none },
     .{ .command = .logout, .names = &.{"/logout"}, .usage = "/logout [PROVIDER]", .summary = "remove a stored login, or pick one", .busy = .refuse, .argument = .one_token },
     .{ .command = .login, .names = &.{"/login"}, .usage = "/login [PROVIDER]", .summary = "log in to a provider, or list providers", .busy = .refuse, .argument = .one_token },
+    .{ .command = .copy, .names = &.{"/copy"}, .usage = "/copy", .summary = "copy the last answer to the clipboard", .busy = .allow, .argument = .none },
 };
 
 comptime {
@@ -327,6 +328,9 @@ const Ui = struct {
     selected_len: usize = 0,
     /// Set while `/login PROVIDER` reads an API key. Its bytes never reach the log, history, or terminal.
     secret: ?*Secret = null,
+    /// The OSC 52 bytes of `/copy`, held until the writer is idle and then until it is done.
+    clipboard: ?[]u8 = null,
+    clipboard_sent: bool = false,
 
     const Notice = struct { text: []const u8, failed: bool = true };
 
@@ -385,6 +389,7 @@ const Ui = struct {
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
+                .copy => if (!try self.copyLast()) return,
             }
             self.clearEditor();
             return;
@@ -495,6 +500,47 @@ const Ui = struct {
         defer out.deinit();
         writeHotkeys(&out.writer, self.options.settings.keys) catch return error.OutOfMemory;
         try self.hostText(out.written());
+    }
+
+    /// Queues the last assistant message's text for the clipboard. False when there is none,
+    /// so the editor keeps the command.
+    fn copyLast(self: *Ui) foo.io.Error!bool {
+        if (self.clipboard != null) {
+            self.warn("a copy is still being written");
+            return false;
+        }
+        const messages = self.history.messages.items;
+        const last = for (0..messages.len) |offset| {
+            const message = messages[messages.len - 1 - offset];
+            if (message.role == .assistant and hasText(message)) break message;
+        } else {
+            self.warn("nothing to copy");
+            return false;
+        };
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(self.allocator);
+        for (last.blocks) |block| if (block == .text) try joined.appendSlice(self.allocator, block.text);
+        self.clipboard = try terminal.clipboard(self.allocator, joined.items);
+        self.clipboard_sent = false;
+        return true;
+    }
+
+    fn hasText(message: foo.provider.Message) bool {
+        for (message.blocks) |block| if (block == .text and block.text.len != 0) return true;
+        return false;
+    }
+
+    /// The writer finished the clipboard write. Terminals never confirm OSC 52, so `copied`
+    /// means only that every byte reached the terminal.
+    fn copied(self: *Ui, written: bool) void {
+        self.allocator.free(self.clipboard.?);
+        self.clipboard = null;
+        self.clipboard_sent = false;
+        self.dirty = true;
+        self.notice = if (written)
+            .{ .text = "copied", .failed = false }
+        else
+            .{ .text = "copy failed: the terminal did not take the clipboard write" };
     }
 
     fn showConfig(self: *Ui) foo.io.Error!void {
@@ -973,11 +1019,12 @@ fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
 }
 
 test "a typed command prefix completes to every entry with a name it starts" {
-    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login" });
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy" });
     try expectCompletions("/m", &.{"/model"});
     try expectCompletions("/e", &.{"/exit"});
     try expectCompletions("/lo", &.{ "/logout", "/login" });
     try expectCompletions("/logi", &.{"/login"});
+    try expectCompletions("/c", &.{ "/config", "/copy" });
     try expectCompletions("/model", &.{"/model"});
     try expectCompletions("  /m", &.{"/model"});
     try expectCompletions("/model ", &.{});
@@ -1051,6 +1098,7 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
     defer ui.closePicker();
     defer ui.closeSecret();
     defer ui.closeLogin();
+    defer if (ui.clipboard) |bytes| a.free(bytes);
     ui.setSelected(options.selected);
     for (options.input.messages) |message| {
         try ui.history.budget.take(runtime.messageBytes(message));
@@ -1093,7 +1141,12 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
         switch (writer.status.load(.acquire)) {
             .failed => return error.IoFailure,
             .pending => {},
-            .idle => if (ui.dirty and now >= next_frame) {
+            .idle, .rejected => |written| if (ui.clipboard_sent) {
+                ui.copied(written == .idle);
+            } else if (ui.clipboard) |sequence| {
+                writer.sendClipboard(operation.io, sequence);
+                ui.clipboard_sent = true;
+            } else if (ui.dirty and now >= next_frame) {
                 const status = ui.status();
                 output.clearRetainingCapacity();
                 const picker: ?view.PickerView = if (ui.picker) |*picker| .{
