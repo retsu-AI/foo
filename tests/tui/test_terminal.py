@@ -54,9 +54,10 @@ class NativeScenarios(unittest.TestCase):
             peer.expect(b"\x1b[?1049l")
 
     def assertColored(self, peer, text, sgr, start):
-        """The last SGR before `text` is `sgr`. ConPTY may put cursor motion between them."""
+        """The SGR in force where `text` is drawn is `sgr`. ConPTY may move the cursor between them,
+        or skip an SGR the previous text already set, so the state is read from the whole capture."""
         offset = peer.expect(text, start=start)
-        before = peer.capture()[start:offset]
+        before = peer.capture()[:offset]
         colors = re.findall(rb"\x1b\[([0-9;]*)m", before)
         self.assertEqual(colors[-1:], [str(sgr).encode()], before[-200:])
 
