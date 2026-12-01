@@ -264,6 +264,7 @@ const Ui = struct {
             self.warn("model switching is unavailable");
             return;
         };
+        // `argument` points into the editor, which is cleared before the switch.
         var selection: [selected_capacity]u8 = undefined;
         if (argument.len > selection.len) {
             self.warn("model name is too long");
@@ -272,10 +273,7 @@ const Ui = struct {
         @memcpy(selection[0..argument.len], argument);
         self.editor.clearRetainingCapacity();
         self.cursor = 0;
-        if (argument.len != 0) {
-            _ = try self.switchModel(models, selection[0..argument.len]);
-            return;
-        }
+        if (argument.len != 0) return self.switchModel(models, selection[0..argument.len]);
         const all = try models.list_fn(models.context, self.operation);
         var picker: Picker = .{ .all = all };
         errdefer picker.deinit(self.allocator);
@@ -284,12 +282,9 @@ const Ui = struct {
         self.picker = picker;
     }
 
-    fn switchModel(self: *Ui, models: Models, selection: []const u8) foo.io.Error!bool {
+    fn switchModel(self: *Ui, models: Models, selection: []const u8) foo.io.Error!void {
         switch (try models.select_fn(models.context, self.operation, selection)) {
-            .failed => |message| {
-                self.warn(message);
-                return false;
-            },
+            .failed => |message| self.warn(message),
             .model => |switched| {
                 self.options.input.settings.model = switched.model;
                 var qualified: [selected_capacity]u8 = undefined;
@@ -297,7 +292,6 @@ const Ui = struct {
                 try self.history.convert(self.allocator, switched.model);
                 const label = std.fmt.bufPrint(&self.reason, "model: {s}", .{self.selected()}) catch &self.reason;
                 self.notice = .{ .text = label, .failed = false };
-                return true;
             },
         }
     }
@@ -339,7 +333,7 @@ const Ui = struct {
                     var qualified: [512]u8 = undefined;
                     const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return;
                     self.closePicker();
-                    _ = try self.switchModel(self.options.models.?, selection);
+                    try self.switchModel(self.options.models.?, selection);
                 } else if (key == .escape or key == bindings.cancel) {
                     self.closePicker();
                 }
@@ -373,6 +367,7 @@ const Ui = struct {
                     self.warn(message);
                     return;
                 }
+                // Relisting replaces the slices `choice` borrows, so keep the key to seek by.
                 var provider: [256]u8 = undefined;
                 var id: [256]u8 = undefined;
                 const provider_copy = provider[0..@min(provider.len, choice.provider.len)];
