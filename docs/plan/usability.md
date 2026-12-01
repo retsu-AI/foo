@@ -595,7 +595,7 @@ ReleaseSafe, `foo config check --model openai-codex/x`, 300 interleaved runs, tr
 - [ ] Root's clean verdict at the exact head SHA.
 - [ ] Bugbot triage done.
 - [ ] Base and verdict are current under the execution playbook and the patch-id rule in `playbooks/shipping.md`.
-- [ ] The root appends U08 to the base-branch stack and the operator lands it bottom-up.
+- [x] The root appends U08 to the base-branch stack and the operator lands it bottom-up. Landed as PR #27, merge commit `8a45cb5`.
 
 ## Close the program
 
