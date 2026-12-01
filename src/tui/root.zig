@@ -476,8 +476,9 @@ const Ui = struct {
                         },
                         .logout => |all| {
                             var provider: [selected_capacity]u8 = undefined;
-                            const copy = provider[0..@min(provider.len, all[item].provider.len)];
-                            @memcpy(copy, all[item].provider[0..copy.len]);
+                            if (all[item].provider.len > provider.len) return self.warn("provider name is too long");
+                            const copy = provider[0..all[item].provider.len];
+                            @memcpy(copy, all[item].provider);
                             self.closePicker();
                             try self.logout(self.options.auth.?, copy);
                         },

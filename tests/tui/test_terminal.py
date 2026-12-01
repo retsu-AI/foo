@@ -512,6 +512,24 @@ class NativeScenarios(unittest.TestCase):
         peer.send(b"\x1b")
         self.quit(peer)
 
+    def test_tui_logout_picker_refuses_a_provider_it_cannot_hold(self):
+        peer = self.tui("--long-login")
+        start = self.submit(peer, "/logout")
+        peer.expect("Pick a login to remove", start=start)
+        start = peer.mark()
+        peer.send("xxx")
+        peer.expect("> xxx", start=start)
+        start = peer.mark()
+        peer.send("\r")
+        peer.expect("provider name is too long", start=start)
+        self.assertNotIn(b"logged out of", peer.capture()[start:])
+        peer.send(b"\x1b")
+        start = self.submit(peer, "/logout")
+        peer.expect("> fixture", start=start)
+        peer.expect("xxxxxxxx", start=start)
+        peer.send(b"\x1b")
+        self.quit(peer)
+
     def test_tui_logout_picker_with_nothing_stored_and_without_auth(self):
         peer = self.tui(columns=60, rows=10)
         self.submit(peer, "/logout fixture")

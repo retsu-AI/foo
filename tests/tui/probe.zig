@@ -64,6 +64,9 @@ pub fn main(init: std.process.Init) !void {
             options.config = null;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
             options.auth = null;
+        } else if (std.mem.eql(u8, argument, "--long-login")) {
+            logins.stored[logins.count] = .{ .provider = &long_provider, .method = .api_key, .detail = "no expiry" };
+            logins.count += 1;
         } else return error.InvalidArgument;
     }
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
@@ -344,9 +347,10 @@ const Models = struct {
 
 /// A scripted `tui.Auth`: two stored logins, removed in memory.
 const Logins = struct {
-    stored: [2]tui.Login = .{
+    stored: [3]tui.Login = .{
         .{ .provider = "fixture", .method = .api_key, .detail = "no expiry" },
         .{ .provider = "other", .method = .oauth, .detail = "expires in 3h" },
+        undefined,
     },
     count: usize = 2,
     message: [300]u8 = undefined,
@@ -373,3 +377,5 @@ const Logins = struct {
         return .{ .failed = std.fmt.bufPrint(&self.message, "not logged in to {s}", .{provider}) catch "not logged in" };
     }
 };
+
+const long_provider: [300]u8 = @splat('x');
