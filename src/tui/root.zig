@@ -48,9 +48,54 @@ pub const Options = struct {
     models: ?Models = null,
 };
 
-const model_command = "/model";
-const model_usage = "usage: /model [PROVIDER/MODEL]";
 const selected_capacity = 256;
+
+const Command = enum { model };
+
+const Spec = struct {
+    command: Command,
+    /// The name, then its aliases.
+    names: []const []const u8,
+    usage: []const u8,
+    busy: enum { allow, refuse },
+    argument: enum { none, one_token },
+
+    fn accepts(self: Spec, rest: []const u8) bool {
+        return switch (self.argument) {
+            .none => rest.len == 0,
+            .one_token => std.mem.indexOfAny(u8, rest, " \t\r\n") == null,
+        };
+    }
+};
+
+const commands = [_]Spec{
+    .{ .command = .model, .names = &.{"/model"}, .usage = "usage: /model [PROVIDER/MODEL]", .busy = .refuse, .argument = .one_token },
+};
+
+comptime {
+    for (std.enums.values(Command)) |command| _ = spec(command);
+}
+
+fn spec(command: Command) Spec {
+    for (commands) |entry| {
+        if (entry.command == command) return entry;
+    }
+    unreachable;
+}
+
+const Parsed = struct { command: Command, rest: []const u8 };
+
+/// A line whose first token is a registered name. Anything else is a prompt.
+fn parseCommand(line: []const u8) ?Parsed {
+    const whitespace = " \t\r\n";
+    const trimmed = std.mem.trim(u8, line, whitespace);
+    const end = std.mem.indexOfAny(u8, trimmed, whitespace) orelse trimmed.len;
+    for (commands) |entry| for (entry.names) |name| {
+        if (std.mem.eql(u8, trimmed[0..end], name))
+            return .{ .command = entry.command, .rest = std.mem.trimStart(u8, trimmed[end..], whitespace) };
+    };
+    return null;
+}
 
 /// Borrows the supplied session, settings, history and services through teardown.
 /// Uses input.run as the first run ID. Initial messages are the committed history.
@@ -203,14 +248,14 @@ const Ui = struct {
 
     fn submit(self: *Ui) foo.io.Error!void {
         if (self.editor.items.len == 0) return;
-        if (modelCommand(self.editor.items)) |command| switch (command) {
-            .open => return self.runModelCommand(""),
-            .select => |argument| return self.runModelCommand(argument),
-            .usage => {
-                self.warn(model_usage);
-                return;
-            },
-        };
+        if (parseCommand(self.editor.items)) |parsed| {
+            const entry = spec(parsed.command);
+            if (!entry.accepts(parsed.rest)) return self.warn(entry.usage);
+            if (entry.busy == .refuse and self.active != null) return self.warn("busy");
+            return switch (parsed.command) {
+                .model => self.runModelCommand(parsed.rest),
+            };
+        }
         if (self.active != null) return;
         if (self.history_incomplete) {
             self.warn("Conversation interrupted");
@@ -256,10 +301,6 @@ const Ui = struct {
 
     /// `/model` with no argument opens the picker; with one it switches directly.
     fn runModelCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
-        if (self.active != null) {
-            self.warn("busy");
-            return;
-        }
         const models = self.options.models orelse {
             self.warn("model switching is unavailable");
             return;
@@ -509,30 +550,27 @@ const Ui = struct {
     }
 };
 
-const ModelCommand = union(enum) { open, select: []const u8, usage };
-
-/// A `/model` line: bare opens the picker, one token switches, more is a usage notice. Anything
-/// else is a prompt.
-fn modelCommand(line: []const u8) ?ModelCommand {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, model_command)) return null;
-    const rest = trimmed[model_command.len..];
-    if (rest.len != 0 and rest[0] != ' ' and rest[0] != '\t') return null;
-    var tokens = std.mem.tokenizeAny(u8, rest, " \t\r\n");
-    const first = tokens.next() orelse return .open;
-    if (tokens.next() != null) return .usage;
-    return .{ .select = first };
+fn expectCommand(line: []const u8, command: Command, rest: []const u8) !void {
+    const parsed = parseCommand(line) orelse return error.TestExpectedCommand;
+    try std.testing.expectEqual(command, parsed.command);
+    try std.testing.expectEqualStrings(rest, parsed.rest);
 }
 
-test "a /model line is bare, one token, or a usage error" {
-    try std.testing.expectEqual(ModelCommand.open, modelCommand("/model").?);
-    try std.testing.expectEqual(ModelCommand.open, modelCommand("  /model   \n").?);
-    try std.testing.expectEqualStrings("pb/m2", modelCommand("/model pb/m2 ").?.select);
-    try std.testing.expectEqualStrings("m2", modelCommand("/model\tm2").?.select);
-    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model a b").?);
-    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model is a command").?);
-    try std.testing.expectEqual(null, modelCommand("/modelx"));
-    try std.testing.expectEqual(null, modelCommand("say /model"));
+test "a command is the first token when it is a registered name" {
+    try expectCommand("/model", .model, "");
+    try expectCommand("  /model   \n", .model, "");
+    try expectCommand("/model pb/m2 ", .model, "pb/m2");
+    try expectCommand("/model\tm2", .model, "m2");
+    try expectCommand("/model a b", .model, "a b");
+    try std.testing.expectEqual(null, parseCommand("/modelx"));
+    try std.testing.expectEqual(null, parseCommand("say /model"));
+    try std.testing.expectEqual(null, parseCommand("/usr/bin/env is a path"));
+}
+
+test "the registry decides which arguments a command takes" {
+    try std.testing.expect(spec(.model).accepts(""));
+    try std.testing.expect(spec(.model).accepts("pb/m2"));
+    try std.testing.expect(!spec(.model).accepts("a b"));
 }
 
 fn lineStart(bytes: []const u8, cursor: usize) usize {
