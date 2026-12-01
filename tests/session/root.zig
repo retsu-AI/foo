@@ -778,3 +778,30 @@ test "unreferenced local artifact counts against quota after reopening" {
     defer allocator.free(output);
     try strings("123456", output);
 }
+
+test "a reasoning record is the recovered level, survives reopen, and waits for a pending dispatch" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var store = try journal.Store.create(allocator, native, tmp.dir, fixture.identity, .{});
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try equal(null, (try store.load(arena.allocator(), operation)).reasoning);
+        try fixture.begin(&store, operation);
+        _ = try store.commit(operation, fixture.intent);
+        try fails(error.InvalidRecord, store.commit(operation, .{ .reasoning = .low }));
+        _ = try store.commit(operation, .{ .tool_result = fixture.result });
+        _ = try store.commit(operation, fixture.outcome);
+        _ = try store.commit(operation, .{ .reasoning = .high });
+        try equal(foo.config.Reasoning.high, (try store.load(arena.allocator(), operation)).reasoning.?);
+        _ = try store.commit(operation, .{ .reasoning = .none });
+    }
+    var reopened = try journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{});
+    defer reopened.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const history = try reopened.load(arena.allocator(), operation);
+    try equal(foo.config.Reasoning.none, history.reasoning.?);
+    try equal(@as(usize, 3), history.messages.len);
+}

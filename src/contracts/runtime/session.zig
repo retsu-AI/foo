@@ -633,14 +633,19 @@ pub const ModelSwitcher = struct {
     /// Lives until `deinit`; the TUI borrows the resolved model from it after a switch.
     retained: std.heap.ArenaAllocator,
 
-    pub fn init(app: *App, session: *Session, launch: configuration.Input, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
+    /// `thinking` is the level the user chose, which every switch carries.
+    pub fn init(app: *App, session: *Session, launch: configuration.Input, thinking: ?configuration.Thinking, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
         // A bad favorites file never blocks the picker: it loads empty with a fault Ctrl+F reports.
         var favorites = try cli.favorites.load(app.allocator, std_io, config_directory);
         errdefer favorites.deinit();
         return .{
             .app = app,
             .session = session,
-            .launch = launch,
+            .launch = with: {
+                var carried = launch;
+                carried.model_patch.thinking = thinking;
+                break :with carried;
+            },
             .config_directory = config_directory,
             .arena = .init(app.allocator),
             .retained = .init(app.allocator),

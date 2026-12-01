@@ -287,7 +287,7 @@ pub const Fixture = struct {
             .message => |message| if (message.role == .user) .user_record else .assistant_record,
             .dispatch_intent => .intent,
             .tool_result => .result_record,
-            .nested_tool, .model => return error.InvalidInput,
+            .nested_tool, .model, .reasoning => return error.InvalidInput,
             .finished => .terminal_record,
         };
         try self.hit(point);

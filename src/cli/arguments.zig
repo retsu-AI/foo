@@ -154,10 +154,10 @@ pub fn parseWithDiscovery(
                 foo.config.Family,
                 try value(argv, &offset, config.max_config_bytes),
             ) orelse return error.InvalidArguments,
-            .@"--thinking" => input.model_patch.thinking = std.meta.stringToEnum(
+            .@"--thinking" => input.model_patch.thinking = .{ .level = std.meta.stringToEnum(
                 foo.config.Reasoning,
                 try value(argv, &offset, config.max_config_bytes),
-            ) orelse return error.InvalidArguments,
+            ) orelse return error.InvalidArguments },
             .@"--credential-env" => input.model_patch.credential_env = try value(argv, &offset, config.max_config_bytes),
             .@"--cwd" => cwd_override = try value(argv, &offset, config.max_config_bytes),
         }

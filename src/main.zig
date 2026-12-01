@@ -208,7 +208,7 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         report(operation.io, @errorName(err));
         return .host;
     };
-    var switcher = runtime.ModelSwitcher.init(app, session, launch, config_directory, operation.io) catch |err| {
+    var switcher = runtime.ModelSwitcher.init(app, session, launch, prepared.thinking, config_directory, operation.io) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);
     };

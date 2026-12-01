@@ -409,8 +409,8 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
         .options_json = options_json,
         .max_output_tokens = model.max_output_tokens,
     };
-    const reasoning: ?Field(cfg.Reasoning) = if (patch.thinking) |level|
-        .{ .value = level, .origin = .{ .key = "thinking", .source = .command_line, .location = "--thinking" } }
+    const reasoning: ?Field(cfg.Reasoning) = if (patch.thinking) |picked|
+        .{ .value = picked.level, .origin = .{ .key = "thinking", .source = .command_line, .location = picked.location } }
     else
         selected.value_ptr.thinking orelse self.thinking;
     if (reasoning) |level| {

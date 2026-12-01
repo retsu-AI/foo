@@ -1092,7 +1092,7 @@ test "thinking resolves from the root, a model entry, or --thinking and is shown
     try equal(foo.config.Reasoning.xhigh, entry.runtime.model.reasoning.?);
     try same("providers.demo.models.deep.thinking", (try sourceOf(entry, "model.reasoning")).input_key.?);
 
-    const flagged = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .selection = "demo/deep", .thinking = .none } });
+    const flagged = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .selection = "demo/deep", .thinking = .{ .level = .none } } });
     try equal(foo.config.Reasoning.none, flagged.runtime.model.reasoning.?);
     const flag_source = try sourceOf(flagged, "model.reasoning");
     try equal(foo.config.Source.command_line, flag_source.source);
@@ -1119,10 +1119,10 @@ test "thinking rejects unknown levels and levels the selected family does not ta
         \\{"providers":{"demo":{"family":"anthropic_messages","base_url":"https://fixture.invalid/v1","models":{"m":{}}}},"model":"demo/m"}
     ;
     const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json = anthropic } }};
-    try std.testing.expectError(error.InvalidConfiguration, call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .minimal } }));
+    try std.testing.expectError(error.InvalidConfiguration, call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .{ .level = .minimal } } }));
     try same("thinking", call.diagnostic.?.path);
     try equal(foo.config.Source.command_line, call.diagnostic.?.source);
     try same("anthropic_messages does not take thinking level minimal; use one of none, low, medium, high, max", call.diagnostic.?.message.?);
-    const max = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .max } });
+    const max = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .{ .level = .max } } });
     try equal(foo.config.Reasoning.max, max.runtime.model.reasoning.?);
 }

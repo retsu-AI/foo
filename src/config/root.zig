@@ -35,9 +35,12 @@ pub const ModelPatch = struct {
     endpoint: ?[]const u8 = null,
     family: ?cfg.Family = null,
     credential_env: ?[]const u8 = null,
-    /// `--thinking`, which overrides the configured `thinking` for the selected model.
-    thinking: ?cfg.Reasoning = null,
+    /// `--thinking`, or a level the TUI carries, which overrides the configured `thinking`.
+    thinking: ?Thinking = null,
 };
+/// A chosen reasoning level and where it was chosen, for provenance: `--thinking`, `/thinking`, or
+/// `journal`.
+pub const Thinking = struct { level: cfg.Reasoning, location: []const u8 = "--thinking" };
 /// Lets the resolver ask whether a provider has a credential without importing auth. It is
 /// consulted only when nothing selects a model. An error ends resolution; the caller reports it.
 pub const Readiness = struct {

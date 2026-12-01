@@ -17,6 +17,7 @@ phase: enum { initial, active, finished } = .initial,
 interrupted: bool = false,
 batch: ?Batch = null,
 model: ?OwnedModel = null,
+reasoning: ?foo.config.Reasoning = null,
 
 const OwnedMessage = struct {
     message: provider.Message,
@@ -62,6 +63,11 @@ pub fn accept(self: *History, allocator: Allocator, limit: usize, record: Record
         .header => return error.InvalidRecord,
         .message => |message| try self.acceptMessage(allocator, limit, message),
         .model => |selection| try self.acceptModel(allocator, limit, selection),
+        .reasoning => |level| {
+            if (self.uncertain_ids.items.len != 0 or self.pendingIntent() != null) return error.InvalidRecord;
+            self.discardBatch();
+            self.reasoning = level;
+        },
         .dispatch_intent => |intent| {
             const expected = self.currentCall() orelse return error.InvalidRecord;
             const batch = &self.batch.?;
@@ -325,5 +331,6 @@ pub fn recovery(self: *const History, allocator: Allocator, sequence: u64) error
             .provider = try allocator.dupe(u8, model.selection.provider),
             .id = try allocator.dupe(u8, model.selection.id),
         } else null,
+        .reasoning = self.reasoning,
     };
 }

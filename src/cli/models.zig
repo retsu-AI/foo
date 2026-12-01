@@ -161,7 +161,8 @@ pub const SwitchError = std.mem.Allocator.Error || error{ Cancelled, DeadlineExc
 /// command-line model flags described the launch model, so they are dropped. A `restored`
 /// selection from the journal accepts an ad hoc id as `--model` did, and keeps this invocation's
 /// explicit `--endpoint`, `--family` and `--credential-env`, which describe how to reach whatever
-/// model the session runs. A built-in accepts any id either way.
+/// model the session runs. A built-in accepts any id either way. Both keep `launch`'s chosen
+/// `thinking`, so a level the user picked follows the session across switches.
 pub const Rule = enum { switched, restored };
 
 /// Resolves `text` (`provider/id`, or `id` against `current`) with the launch's configuration
@@ -178,6 +179,7 @@ pub fn select(a: std.mem.Allocator, operation: foo.io.Context, launch: config.In
         .switched => .{ .ad_hoc = false },
         .restored => .{ .endpoint = launch.model_patch.endpoint, .family = launch.model_patch.family, .credential_env = launch.model_patch.credential_env },
     };
+    input.model_patch.thinking = launch.model_patch.thinking;
     input.model_patch.selection = text;
     if (std.mem.indexOfScalar(u8, text, '/') == null) input.model_patch.provider = current;
     return resolveLaunch(a, operation, input, resolver, qualified);
@@ -226,7 +228,9 @@ pub fn credentialFailure(a: std.mem.Allocator, operation: foo.io.Context, model:
 
 pub const Prepared = union(enum) {
     /// The launch to run with. `recovery` is the journal's state when the session resumed.
-    ready: struct { settings: config.Effective, recovery: ?foo.session.Recovery },
+    /// `thinking` is the level `--thinking` chose or the journal restored, which a later model
+    /// switch carries.
+    ready: struct { settings: config.Effective, recovery: ?foo.session.Recovery, thinking: ?config.Thinking },
     failed: Failure,
 };
 
@@ -236,10 +240,13 @@ pub const Prepared = union(enum) {
 /// already hold it, so a later resume never falls back to the configuration default. A recorded
 /// model that can no longer be used is a failure in the switch's words. A resume resolves its
 /// launch with `model_optional`, so a journal without a model record leaves nothing selected; that
-/// fails as a fresh run without a selection does.
+/// fails as a fresh run without a selection does. The journal's reasoning level is restored the
+/// same way unless the command line named `--thinking`, and a `--thinking` the journal does not
+/// already hold is recorded.
 pub fn prepare(a: std.mem.Allocator, operation: foo.io.Context, launch: config.Input, resolver: *const auth.Resolver, effective: config.Effective, store: ?foo.session.Store, mode: root.SessionMode) SwitchError!Prepared {
     var settings = effective;
     var recovery: ?foo.session.Recovery = null;
+    var input = launch;
     if (mode == .@"resume") {
         const journal = store orelse return .{ .failed = .{ .message = "configured session store is unavailable", .exit = .storage } };
         const recovered = journal.load_fn(journal.context, a, operation) catch |err| return switch (err) {
@@ -247,16 +254,22 @@ pub fn prepare(a: std.mem.Allocator, operation: foo.io.Context, launch: config.I
             else => .{ .failed = .{ .message = "run ended with storage_error", .exit = .storage } },
         };
         recovery = recovered;
+        const journal_level = launch.model_patch.thinking == null and recovered.reasoning != null;
+        if (journal_level) input.model_patch.thinking = .{ .level = recovered.reasoning.?, .location = "journal" };
         const overridden = launch.model_patch.selection != null or launch.model_patch.provider != null;
-        if (recovered.model) |selection| if (!overridden) {
+        if (recovered.model != null and !overridden) {
+            const selection = recovered.model.?;
             const text = try std.mem.concat(a, u8, &.{ selection.provider, "/", selection.id });
-            switch (try select(a, operation, launch, resolver, text, effective.selected.provider, .restored)) {
+            switch (try select(a, operation, input, resolver, text, effective.selected.provider, .restored)) {
                 .failed => |failure| return .{ .failed = failure },
                 .model => |restored| settings = restored,
             }
+        } else if (journal_level and settings.selected.provider.len != 0) switch (try required(a, operation, input, resolver)) {
+            .failed => |failure| return .{ .failed = failure },
+            .model => |selected| settings = selected,
         };
     }
-    if (settings.selected.provider.len == 0) switch (try required(a, operation, launch, resolver)) {
+    if (settings.selected.provider.len == 0) switch (try required(a, operation, input, resolver)) {
         .failed => |failure| return .{ .failed = failure },
         .model => |selected| settings = selected,
     };
@@ -274,13 +287,23 @@ pub fn prepare(a: std.mem.Allocator, operation: foo.io.Context, launch: config.I
             error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => |shared| shared,
             else => .{ .failed = .{ .message = "the journal rejected the model record", .exit = .storage } },
         };
+        const recorded_level = if (recovery) |recovered| recovered.reasoning else null;
+        if (launch.model_patch.thinking) |chosen| if (recorded_level != chosen.level) recordReasoning(store.?, operation, chosen.level) catch |err| return switch (err) {
+            error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => |shared| shared,
+            else => .{ .failed = .{ .message = "the journal rejected the reasoning record", .exit = .storage } },
+        };
     }
-    return .{ .ready = .{ .settings = settings, .recovery = recovery } };
+    return .{ .ready = .{ .settings = settings, .recovery = recovery, .thinking = input.model_patch.thinking } };
 }
 
 /// Commits the `model` record that a later `--resume` restores.
 pub fn record(store: foo.session.Store, operation: foo.io.Context, settings: config.Effective) foo.session.Error!void {
     _ = try store.commit_fn(store.context, operation, .{ .model = .{ .provider = settings.selected.provider, .id = settings.selected.model } });
+}
+
+/// Commits the `reasoning` record that a later `--resume` restores.
+pub fn recordReasoning(store: foo.session.Store, operation: foo.io.Context, level: cfg.Reasoning) foo.session.Error!void {
+    _ = try store.commit_fn(store.context, operation, .{ .reasoning = level });
 }
 
 const testing = std.testing;
@@ -337,7 +360,9 @@ test "select resolves the switch and names unknown or uncredentialed models" {
 /// A scripted journal: the recovered selection in, the committed records out.
 const ScriptedStore = struct {
     recovered: ?foo.session.ModelSelection,
+    reasoning: ?cfg.Reasoning = null,
     committed: std.ArrayList(foo.session.ModelSelection) = .empty,
+    levels: std.ArrayList(cfg.Reasoning) = .empty,
     a: std.mem.Allocator,
 
     fn interface(self: *ScriptedStore) foo.session.Store {
@@ -346,13 +371,17 @@ const ScriptedStore = struct {
 
     fn commit(raw: *anyopaque, _: foo.io.Context, entry: foo.session.Record) foo.session.Error!u64 {
         const self: *ScriptedStore = @ptrCast(@alignCast(raw));
-        try self.committed.append(self.a, .{ .provider = try self.a.dupe(u8, entry.model.provider), .id = try self.a.dupe(u8, entry.model.id) });
-        return self.committed.items.len;
+        switch (entry) {
+            .model => |selection| try self.committed.append(self.a, .{ .provider = try self.a.dupe(u8, selection.provider), .id = try self.a.dupe(u8, selection.id) }),
+            .reasoning => |level| try self.levels.append(self.a, level),
+            else => return error.CommitFailed,
+        }
+        return self.committed.items.len + self.levels.items.len;
     }
 
     fn load(raw: *anyopaque, _: std.mem.Allocator, _: foo.io.Context) foo.session.Error!foo.session.Recovery {
         const self: *ScriptedStore = @ptrCast(@alignCast(raw));
-        return .{ .messages = &.{}, .uncertain_call_ids = &.{}, .last_sequence = 1, .interrupted = false, .model = self.recovered };
+        return .{ .messages = &.{}, .uncertain_call_ids = &.{}, .last_sequence = 1, .interrupted = false, .model = self.recovered, .reasoning = self.reasoning };
     }
 };
 
@@ -459,4 +488,60 @@ test "prepare restores the recorded model when the launch has no selection" {
     try testing.expectEqualStrings("config missing_value from defaults at model: no model selected and no provider has a credential. Run foo auth login PROVIDER or set \"model\" in config", unselected.message);
     try testing.expectEqual(root.Exit.usage, unselected.exit);
     try testing.expectEqual(@as(usize, 0), empty.committed.items.len);
+}
+
+test "prepare restores the journal's reasoning level unless --thinking names one, and records a new one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancellation: foo.io.Cancellation = .{};
+    const operation: foo.io.Context = .{ .io = testing.io, .cancellation = &cancellation, .clock = .{ .context = &cancellation, .now_fn = testNow } };
+    const cwd = if (@import("builtin").os.tag == .windows) "C:\\fixture" else "/fixture";
+    const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json =
+        \\{"providers":{"local":{"family":"openai_chat","base_url":"https://local.invalid/v1","credential":null,"models":{"fixture":{},"other":{}}},
+        \\"claude":{"family":"anthropic_messages","base_url":"https://claude.invalid/v1","credential":null,"models":{"c":{}}}},
+        \\"model":"local/fixture","thinking":"low"}
+    } }};
+    var environment: std.process.Environ.Map = .init(a);
+    const resolver: auth.Resolver = .{ .environment = &environment };
+    const launch: config.Input = .{ .cwd = cwd, .layers = &layers };
+    var diagnostic: ?config.Diagnostic = null;
+    const effective = try config.resolve(a, operation, launch, &diagnostic);
+    try testing.expectEqual(cfg.Reasoning.low, effective.runtime.model.reasoning.?);
+
+    // Fresh without --thinking: the configured level runs and nothing about it is journaled.
+    var fresh: ScriptedStore = .{ .recovered = null, .a = a };
+    const started = (try prepare(a, operation, launch, &resolver, effective, fresh.interface(), .fresh)).ready;
+    try testing.expectEqual(cfg.Reasoning.low, started.settings.runtime.model.reasoning.?);
+    try testing.expectEqual(@as(?config.Thinking, null), started.thinking);
+    try testing.expectEqual(@as(usize, 0), fresh.levels.items.len);
+
+    // Resume: the journal's level wins over the configured one, with and without a model record.
+    var resumed: ScriptedStore = .{ .recovered = .{ .provider = "local", .id = "other" }, .reasoning = .xhigh, .a = a };
+    const restored = (try prepare(a, operation, launch, &resolver, effective, resumed.interface(), .@"resume")).ready;
+    try testing.expectEqualStrings("other", restored.settings.runtime.model.id);
+    try testing.expectEqual(cfg.Reasoning.xhigh, restored.settings.runtime.model.reasoning.?);
+    try testing.expectEqual(cfg.Reasoning.xhigh, restored.thinking.?.level);
+    try testing.expectEqual(@as(usize, 0), resumed.levels.items.len);
+    var level_only: ScriptedStore = .{ .recovered = null, .reasoning = .none, .a = a };
+    try testing.expectEqual(cfg.Reasoning.none, (try prepare(a, operation, launch, &resolver, effective, level_only.interface(), .@"resume")).ready.settings.runtime.model.reasoning.?);
+
+    // Resume with --thinking: the flag wins and is journaled once.
+    var flagged = launch;
+    flagged.model_patch = .{ .thinking = .{ .level = .high } };
+    const flagged_effective = try config.resolve(a, operation, flagged, &diagnostic);
+    const overridden = (try prepare(a, operation, flagged, &resolver, flagged_effective, resumed.interface(), .@"resume")).ready;
+    try testing.expectEqual(cfg.Reasoning.high, overridden.settings.runtime.model.reasoning.?);
+    try testing.expectEqualSlices(cfg.Reasoning, &.{.high}, resumed.levels.items);
+    resumed.reasoning = .high;
+    _ = try prepare(a, operation, flagged, &resolver, flagged_effective, resumed.interface(), .@"resume");
+    try testing.expectEqual(@as(usize, 1), resumed.levels.items.len);
+
+    // A carried level the next model's family does not take fails with the levels it takes.
+    var carried = launch;
+    carried.model_patch.thinking = .{ .level = .xhigh, .location = "/thinking" };
+    const refused = (try select(a, operation, carried, &resolver, "claude/c", "local", .switched)).failed;
+    try testing.expectEqualStrings("config invalid_value from command_line at thinking: anthropic_messages does not take thinking level xhigh; use one of none, low, medium, high, max", refused.message);
+    carried.model_patch.thinking = .{ .level = .max, .location = "/thinking" };
+    try testing.expectEqual(cfg.Reasoning.max, (try select(a, operation, carried, &resolver, "claude/c", "local", .switched)).model.runtime.model.reasoning.?);
 }

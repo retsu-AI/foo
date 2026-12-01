@@ -2,7 +2,7 @@
 
 F07 implements `foo.session.Store` for one linear conversation. Use `Store.initMemory` for volatile history or `Store.create` and `Store.open` for local persistence. The local store borrows an open, iterable, private session directory and its `std.Io` for the lifetime of the store. Keep the store at a stable address while the core uses `store.interface()`. Calls to one handle are sequential. Close the store with `deinit`.
 
-Supply the same non-secret configuration identity on create and reopen. Opening a journal with a different identity returns `IdentityMismatch`. The host provides recovered messages explicitly as older input to the next prompt. The core commits each new user prompt, the completed assistant messages, and the tool records. The host supplies any system prompt or external history that the core did not journal, and commits a `model` record for the launch model when it creates a session, for a `--model` or `--provider` override on resume, and when the user switches models between runs. `Recovery.model` is the last such record, so a version 2 journal always names its model.
+Supply the same non-secret configuration identity on create and reopen. Opening a journal with a different identity returns `IdentityMismatch`. The host provides recovered messages explicitly as older input to the next prompt. The core commits each new user prompt, the completed assistant messages, and the tool records. The host supplies any system prompt or external history that the core did not journal, and commits a `model` record for the launch model when it creates a session, for a `--model` or `--provider` override on resume, and when the user switches models between runs. `Recovery.model` is the last such record, so a version 2 journal always names its model. The host also commits a `reasoning` record, one of `none`, `minimal`, `low`, `medium`, `high`, `max`, or `xhigh`, when `--thinking` names a level the journal does not hold and when the TUI `/thinking` command sets one. `Recovery.reasoning` is the last such record. A resume restores it unless `--thinking` names another, and a `/model` switch keeps it.
 
 ## Format version 2
 
@@ -12,11 +12,12 @@ Supply the same non-secret configuration identity on create and reopen. Opening 
 {"crc32":"037e0ca1","payload":{"sequence":1,"record":{"header":{"version":2,"config_identity":"cwd-hash"}}}}
 {"crc32":"2230ae20","payload":{"sequence":2,"record":{"message":{"role":"user","blocks":[{"text":"Hello"}]}}}}
 {"crc32":"89b19a85","payload":{"sequence":3,"record":{"model":{"provider":"zai","id":"glm-5.3"}}}}
+{"crc32":"228bc234","payload":{"sequence":4,"record":{"reasoning":"high"}}}
 ```
 
 UTF-8 byte fields use JSON strings. An opaque byte field that contains invalid UTF-8 uses a JSON array of byte values. The checksum detects accidental changes. Keep the directory private and restrict access to the session owner.
 
-A `model` record needs a valid provider id and model id. It is refused while a tool dispatch is pending or a call is uncertain. A tool batch whose call was never dispatched is abandoned by the `model` record, as a new prompt abandons it. Version 1 journals fail to open with `UnsupportedVersion`: their identity covered the model, which version 2 records instead.
+A `model` record needs a valid provider id and model id. It is refused while a tool dispatch is pending or a call is uncertain. A `reasoning` record follows the same rule. A tool batch whose call was never dispatched is abandoned by the `model` record, as a new prompt abandons it. Version 1 journals fail to open with `UnsupportedVersion`: their identity covered the model, which version 2 records instead.
 
 ## Commit and recovery
 
