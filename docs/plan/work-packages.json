@@ -932,7 +932,7 @@
         "Add host text to the transcript pane. view.Log gains an entry kind for text the TUI writes itself, rendered in the muted color, never sent to the model, never journaled.",
         "/quit and /exit set Ui.quit. /hotkeys writes the configured keys, the fixed keys, and the command registry with usage lines to the transcript pane.",
         "/config writes the redacted effective configuration through a new Options.config interface whose host side calls config.effectiveJson on Session.settings. Read-only.",
-        "/logout <provider> calls auth.Store.remove through a new Options.auth interface. Without an argument it writes the foo auth list rows to the transcript pane."
+        "/logout <provider> calls auth.Store.remove through a new Options.auth interface. Without an argument it opens the /model picker over the stored logins, and Enter logs out of the highlighted one."
       ],
       "acceptance": [
         "Each command refuses or runs while a run is active per the Busy column in docs/plan/commands.md, with the status row sentence busy for a refusal.",
@@ -943,7 +943,7 @@
         "Registry shape and the host-text path documented in src/tui/README.md.",
         "Swarm verdict at the exact head SHA, base and head SHAs recorded."
       ],
-      "status": "planned",
+      "status": "complete",
       "linear": {
         "id": "ENG-1588",
         "uuid": "f09bf740-a250-40f7-bf28-cb72e17c5388",
@@ -957,7 +957,8 @@
       "dependencies": [
         "T01",
         "U04",
-        "U06"
+        "U06",
+        "U02"
       ],
       "paths": [
         "src/tui/**",
@@ -969,7 +970,16 @@
         "src/providers/request.zig",
         "src/platform/terminal/**",
         "tests/config/**",
-        "tests/providers/**"
+        "tests/providers/**",
+        "src/cli/**",
+        "src/session/**",
+        "src/mcp/**",
+        "tests/core/fixture.zig",
+        "src/main.zig",
+        "tests/cli/**",
+        "tests/session/**",
+        "build.zig",
+        "docs/plan/usability.md"
       ],
       "contracts_consumed": [
         "src/contracts/**"
@@ -991,7 +1001,7 @@
         "Reasoning field documented in src/config/README.md and src/providers/README.md.",
         "Swarm verdict at the exact head SHA, base and head SHAs recorded."
       ],
-      "status": "planned",
+      "status": "in_progress",
       "linear": {
         "id": "ENG-1589",
         "uuid": "bce529ba-d349-4d2f-8d24-66287dbbf7bc",
