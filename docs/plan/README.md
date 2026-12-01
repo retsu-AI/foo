@@ -20,6 +20,7 @@ Open [the complete HTML view](index.html) locally. It contains all six original 
 | [Testing and release](../testing.md) | Proposed behavioral fixtures, native platform coverage, performance methodology, and first-release acceptance |
 | [Evidence](evidence.md) | QQ, FX, and PI findings and the historical problems this design addresses |
 | [Usability program](usability.md) | U01 through U08. Platform trust, typed failure reasons, provider-then-models configuration, committed `.foo/` with private `foo.json`, `foo auth`, Codex and SuperGrok login, OpenCode Go, and TUI model switching |
+| [TUI slash commands](commands.md) | The command registry after `/model`. Nineteen commands grouped into four waves by what blocks them, with what the engine can do today |
 | [Work-package data](work-packages.json) | Machine-readable task packets used by the HTML board |
 
 ## First-release scope
