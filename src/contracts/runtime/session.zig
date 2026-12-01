@@ -773,3 +773,58 @@ pub const ConfigView = struct {
         };
     }
 };
+
+/// The host side of `/logout`: the stored logins of the user configuration directory.
+pub const AuthView = struct {
+    app: *App,
+    arena: std.heap.ArenaAllocator,
+
+    const no_store = "no user configuration directory. Set FOO_CONFIG_DIR to an absolute path";
+
+    pub fn init(app: *App) AuthView {
+        return .{ .app = app, .arena = .init(app.allocator) };
+    }
+
+    pub fn deinit(self: *AuthView) void {
+        self.arena.deinit();
+    }
+
+    pub fn interface(self: *AuthView) tui.Auth {
+        return .{ .context = self, .list_fn = list, .logout_fn = logout };
+    }
+
+    fn list(raw: *anyopaque, operation: io.Context) io.Error!tui.Logins {
+        const self: *AuthView = @ptrCast(@alignCast(raw));
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const store = self.app.authentication.store orelse return .{ .failed = no_store };
+        const snapshot = store.read(a, operation) catch |err| return .{ .failed = try self.failure(err) };
+        const now_ms = std.Io.Timestamp.now(operation.io, .real).toMilliseconds();
+        const logins = try a.alloc(tui.Login, snapshot.entries.count());
+        for (logins, snapshot.entries.keys(), snapshot.entries.values()) |*login, provider, entry| login.* = switch (entry) {
+            .api_key => .{ .provider = provider, .method = .api_key, .detail = "no expiry" },
+            .oauth => |token| .{ .provider = provider, .method = .oauth, .detail = try std.fmt.allocPrint(a, "expires in {d}h", .{
+                std.math.divCeil(i64, @max(0, token.expires_ms -| @as(i64, @intCast(now_ms))), 3_600_000) catch unreachable,
+            }) },
+        };
+        return .{ .logins = logins };
+    }
+
+    /// Reads first because `Store.remove` succeeds when nothing is stored.
+    fn logout(raw: *anyopaque, operation: io.Context, provider: []const u8) io.Error!tui.Logout {
+        const self: *AuthView = @ptrCast(@alignCast(raw));
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const store = self.app.authentication.store orelse return .{ .failed = no_store };
+        const snapshot = store.read(a, operation) catch |err| return .{ .failed = try self.failure(err) };
+        if (!snapshot.entries.contains(provider))
+            return .{ .failed = try std.fmt.allocPrint(a, "not logged in to {s}", .{provider}) };
+        store.remove(a, operation, provider) catch |err| return .{ .failed = try self.failure(err) };
+        return .removed;
+    }
+
+    fn failure(self: *AuthView, err: auth.Error) io.Error![]const u8 {
+        const failed = cli.authFailureMessage(self.arena.allocator(), self.app.authentication.store, err) catch |shared| return shared;
+        return failed.message;
+    }
+};

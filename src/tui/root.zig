@@ -35,6 +35,24 @@ pub const Models = struct {
     favorite_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
 };
 
+pub const Login = view.Login;
+
+/// The stored logins `/logout` offers, or the status row sentence when the store is unusable.
+pub const Logins = union(enum) {
+    logins: []const Login,
+    failed: []const u8,
+};
+
+pub const Logout = union(enum) { removed, failed: []const u8 };
+
+/// The host side of `/logout`. Returned slices stay valid until the next call on the same context.
+pub const Auth = struct {
+    context: *anyopaque,
+    /// Stored logins only: foo cannot remove a credential that comes from an environment variable.
+    list_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error!Logins,
+    logout_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!Logout,
+};
+
 /// The host side of `/config`.
 pub const Config = struct {
     context: *anyopaque,
@@ -54,11 +72,12 @@ pub const Options = struct {
     selected: []const u8 = "",
     models: ?Models = null,
     config: ?Config = null,
+    auth: ?Auth = null,
 };
 
 const selected_capacity = 256;
 
-const Command = enum { model, quit, hotkeys, config };
+const Command = enum { model, quit, hotkeys, config, logout };
 
 const Spec = struct {
     command: Command,
@@ -83,6 +102,7 @@ const commands = [_]Spec{
     .{ .command = .quit, .names = &.{ "/quit", "/exit" }, .usage = "/quit", .summary = "leave foo", .busy = .allow, .argument = .none },
     .{ .command = .hotkeys, .names = &.{"/hotkeys"}, .usage = "/hotkeys", .summary = "list keys and commands", .busy = .allow, .argument = .none },
     .{ .command = .config, .names = &.{"/config"}, .usage = "/config", .summary = "show the effective configuration, secrets redacted", .busy = .allow, .argument = .none },
+    .{ .command = .logout, .names = &.{"/logout"}, .usage = "/logout [PROVIDER]", .summary = "remove a stored login, or pick one", .busy = .refuse, .argument = .one_token },
 };
 
 comptime {
@@ -273,6 +293,7 @@ const Ui = struct {
             if (entry.busy == .refuse and self.active != null) return self.warn("busy");
             switch (parsed.command) {
                 .model => return self.runModelCommand(parsed.rest),
+                .logout => return self.runLogoutCommand(parsed.rest),
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
@@ -344,6 +365,35 @@ const Ui = struct {
     fn showConfig(self: *Ui) foo.io.Error!void {
         const host = self.options.config orelse return self.warn("configuration is unavailable");
         try self.hostText(try host.json_fn(host.context, self.operation));
+    }
+
+    /// `/logout` with no argument opens the picker on the stored logins; with one it logs out.
+    fn runLogoutCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        const host = self.options.auth orelse return self.warn("logout is unavailable");
+        var provider: [selected_capacity]u8 = undefined;
+        if (argument.len > provider.len) return self.warn("provider name is too long");
+        @memcpy(provider[0..argument.len], argument);
+        self.clearEditor();
+        if (argument.len != 0) return self.logout(host, provider[0..argument.len]);
+        switch (try host.list_fn(host.context, self.operation)) {
+            .failed => |message| self.warn(message),
+            .logins => |all| {
+                var picker: Picker = .{ .items = .{ .logout = all } };
+                errdefer picker.deinit(self.allocator);
+                try picker.refilter(self.allocator);
+                self.picker = picker;
+            },
+        }
+    }
+
+    fn logout(self: *Ui, host: Auth, provider: []const u8) foo.io.Error!void {
+        switch (try host.logout_fn(host.context, self.operation, provider)) {
+            .failed => |message| self.warn(message),
+            .removed => {
+                const label = std.fmt.bufPrint(&self.reason, "logged out of {s}", .{provider}) catch &self.reason;
+                self.notice = .{ .text = label, .failed = false };
+            },
+        }
     }
 
     /// `/model` with no argument opens the picker; with one it switches directly.
@@ -424,7 +474,13 @@ const Ui = struct {
                             self.closePicker();
                             try self.switchModel(self.options.models.?, selection);
                         },
-                        .logout => unreachable,
+                        .logout => |all| {
+                            var provider: [selected_capacity]u8 = undefined;
+                            const copy = provider[0..@min(provider.len, all[item].provider.len)];
+                            @memcpy(copy, all[item].provider[0..copy.len]);
+                            self.closePicker();
+                            try self.logout(self.options.auth.?, copy);
+                        },
                     }
                 } else if (key == .escape or key == bindings.cancel) {
                     self.closePicker();
@@ -658,6 +714,7 @@ test "a command is the first token when it is a registered name" {
     try expectCommand("/exit", .quit, "");
     try expectCommand(" /hotkeys", .hotkeys, "");
     try expectCommand("/config now", .config, "now");
+    try expectCommand("/logout other", .logout, "other");
     try std.testing.expectEqual(null, parseCommand("/exits"));
     try std.testing.expectEqual(null, parseCommand("/"));
 }
@@ -669,6 +726,8 @@ test "the registry decides which arguments a command takes" {
     try std.testing.expect(spec(.quit).accepts(""));
     try std.testing.expect(!spec(.quit).accepts("now"));
     try std.testing.expect(!spec(.config).accepts("x"));
+    try std.testing.expect(spec(.logout).accepts(""));
+    try std.testing.expect(!spec(.logout).accepts("a b"));
 }
 
 test "every command and alias appears in the hotkeys text" {
