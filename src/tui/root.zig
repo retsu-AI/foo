@@ -88,6 +88,19 @@ pub const Thinking = struct {
     set_fn: *const fn (*anyopaque, foo.io.Context, foo.config.Reasoning) foo.io.Error!Thought,
 };
 
+pub const McpState = enum { not_connected, connected, failed, disabled };
+pub const McpAction = enum { reconnect, enable, disable };
+pub const McpServer = struct { id: []const u8, transport: enum { stdio, http }, state: McpState };
+
+/// The host side of `/mcp`. Returned slices stay valid until the next call on the same context.
+pub const Mcp = struct {
+    context: *anyopaque,
+    /// Every configured server in configuration order.
+    list_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const McpServer,
+    /// The server's state after the action, or null when no configured server has the id.
+    control_fn: *const fn (*anyopaque, foo.io.Context, []const u8, McpAction) foo.io.Error!?McpState,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -103,12 +116,13 @@ pub const Options = struct {
     auth: ?Auth = null,
     login: ?LoginHost = null,
     thinking: ?Thinking = null,
+    mcp: ?Mcp = null,
 };
 
 const selected_capacity = 256;
 const secret_capacity = 16 * 1024;
 
-const Command = enum { model, quit, hotkeys, config, logout, login, copy, thinking };
+const Command = enum { model, quit, hotkeys, config, logout, login, copy, thinking, mcp };
 
 const Spec = struct {
     command: Command,
@@ -118,12 +132,13 @@ const Spec = struct {
     usage: []const u8,
     summary: []const u8,
     busy: enum { allow, refuse },
-    argument: enum { none, one_token },
+    argument: enum { none, one_token, two_tokens },
 
     fn accepts(self: Spec, rest: []const u8) bool {
         return switch (self.argument) {
             .none => rest.len == 0,
-            .one_token => std.mem.indexOfAny(u8, rest, " \t\r\n") == null,
+            .one_token => std.mem.indexOfAny(u8, rest, whitespace) == null,
+            .two_tokens => rest.len == 0 or tokens(rest) != null,
         };
     }
 };
@@ -137,7 +152,19 @@ const commands = [_]Spec{
     .{ .command = .login, .names = &.{"/login"}, .usage = "/login [PROVIDER]", .summary = "log in to a provider, or list providers", .busy = .refuse, .argument = .one_token },
     .{ .command = .copy, .names = &.{"/copy"}, .usage = "/copy", .summary = "copy the last answer to the clipboard", .busy = .allow, .argument = .none },
     .{ .command = .thinking, .names = &.{"/thinking"}, .usage = "/thinking [LEVEL]", .summary = "show or set the reasoning level", .busy = .refuse, .argument = .one_token },
+    .{ .command = .mcp, .names = &.{"/mcp"}, .usage = "/mcp [reconnect|enable|disable SERVER]", .summary = "list MCP servers, or control one", .busy = .refuse, .argument = .two_tokens },
 };
+
+const whitespace = " \t\r\n";
+
+/// Exactly two whitespace-separated tokens.
+fn tokens(rest: []const u8) ?[2][]const u8 {
+    var iterator = std.mem.tokenizeAny(u8, rest, whitespace);
+    const first = iterator.next() orelse return null;
+    const second = iterator.next() orelse return null;
+    if (iterator.next() != null) return null;
+    return .{ first, second };
+}
 
 comptime {
     for (std.enums.values(Command)) |command| _ = spec(command);
@@ -156,7 +183,6 @@ const Parsed = struct { command: Command, rest: []const u8 };
 
 /// A line whose first token is a registered name. Anything else is a prompt.
 fn parseCommand(line: []const u8) ?Parsed {
-    const whitespace = " \t\r\n";
     const trimmed = std.mem.trim(u8, line, whitespace);
     const end = std.mem.indexOfAny(u8, trimmed, whitespace) orelse trimmed.len;
     for (commands) |entry| for (entry.names) |name| {
@@ -399,6 +425,7 @@ const Ui = struct {
                 .logout => return self.runLogoutCommand(parsed.rest),
                 .login => return self.runLoginCommand(parsed.rest),
                 .thinking => return self.runThinkingCommand(parsed.rest),
+                .mcp => return self.runMcpCommand(parsed.rest),
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
@@ -476,7 +503,7 @@ const Ui = struct {
             .complete => {
                 const entry = commands[matches[cursor].spec];
                 try self.replaceEditor(matches[cursor].name);
-                if (entry.argument == .one_token) try self.insert(" ");
+                if (entry.argument != .none) try self.insert(" ");
             },
             .key => |key| {
                 if (key == bindings.submit) {
@@ -684,6 +711,34 @@ const Ui = struct {
                 self.notice = .{ .text = label, .failed = false };
             },
         }
+    }
+
+    /// `/mcp` with no argument lists the servers as host text; `/mcp ACTION SERVER` controls one.
+    fn runMcpCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        const host = self.options.mcp orelse return self.warn("MCP is unavailable");
+        if (argument.len == 0) {
+            const servers = try host.list_fn(host.context, self.operation);
+            if (servers.len == 0) return self.warn("no MCP servers configured");
+            var out: std.Io.Writer.Allocating = .init(self.allocator);
+            defer out.deinit();
+            writeMcp(&out.writer, servers) catch return error.OutOfMemory;
+            self.clearEditor();
+            return self.hostText(out.written());
+        }
+        const pair = tokens(argument).?;
+        const action = std.meta.stringToEnum(McpAction, pair[0]) orelse
+            return self.warn(std.fmt.bufPrint(&self.reason, "usage: {s}", .{spec(.mcp).usage}) catch "usage");
+        var id: [selected_capacity]u8 = undefined;
+        if (pair[1].len > id.len) return self.warn("server name is too long");
+        const server = id[0..pair[1].len];
+        @memcpy(server, pair[1]);
+        self.clearEditor();
+        const result = try host.control_fn(host.context, self.operation, server, action) orelse {
+            const label = std.fmt.bufPrint(&self.reason, "unknown MCP server {s}", .{server}) catch "unknown MCP server";
+            return self.warn(label);
+        };
+        const label = std.fmt.bufPrint(&self.reason, "{s}: {s}", .{ server, mcpStateText(result) }) catch &self.reason;
+        self.notice = .{ .text = label, .failed = result == .failed };
     }
 
     /// `/model` with no argument opens the picker; with one it switches directly.
@@ -1023,6 +1078,27 @@ fn writeHotkeys(writer: *std.Io.Writer, bindings: @FieldType(config.Tui, "keys")
     }
 }
 
+fn mcpStateText(state: McpState) []const u8 {
+    return switch (state) {
+        .not_connected => "not connected",
+        .connected => "connected",
+        .failed => "failed",
+        .disabled => "disabled",
+    };
+}
+
+/// The `/mcp` text: one row per server with its transport and state.
+fn writeMcp(writer: *std.Io.Writer, servers: []const McpServer) std.Io.Writer.Error!void {
+    var width: usize = 0;
+    for (servers) |server| width = @max(width, server.id.len);
+    try writer.writeAll("MCP servers");
+    for (servers) |server| {
+        try writer.print("\n  {s}", .{server.id});
+        try writer.splatByteAll(' ', width + 2 - server.id.len);
+        try writer.print("{s:<7}{s}", .{ @tagName(server.transport), mcpStateText(server.state) });
+    }
+}
+
 fn expectCommand(line: []const u8, command: Command, rest: []const u8) !void {
     const parsed = parseCommand(line) orelse return error.TestExpectedCommand;
     try std.testing.expectEqual(command, parsed.command);
@@ -1044,6 +1120,7 @@ test "a command is the first token when it is a registered name" {
     try expectCommand("/config now", .config, "now");
     try expectCommand("/logout other", .logout, "other");
     try expectCommand("/login anthropic", .login, "anthropic");
+    try expectCommand("/mcp disable  work", .mcp, "disable  work");
     try std.testing.expectEqual(null, parseCommand("/exits"));
     try std.testing.expectEqual(null, parseCommand("/"));
 }
@@ -1055,14 +1132,15 @@ fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
 }
 
 test "a typed command prefix completes to every entry with a name it starts" {
-    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy", "/thinking" });
-    try expectCompletions("/m", &.{"/model"});
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy", "/thinking", "/mcp" });
+    try expectCompletions("/mc", &.{"/mcp"});
+    try expectCompletions("/m", &.{ "/model", "/mcp" });
     try expectCompletions("/e", &.{"/exit"});
     try expectCompletions("/lo", &.{ "/logout", "/login" });
     try expectCompletions("/logi", &.{"/login"});
     try expectCompletions("/c", &.{ "/config", "/copy" });
     try expectCompletions("/model", &.{"/model"});
-    try expectCompletions("  /m", &.{"/model"});
+    try expectCompletions("  /mo", &.{"/model"});
     try expectCompletions("/model ", &.{});
     try expectCompletions("/zzz", &.{});
     try expectCompletions("say /m", &.{});
@@ -1078,6 +1156,25 @@ test "the registry decides which arguments a command takes" {
     try std.testing.expect(!spec(.config).accepts("x"));
     try std.testing.expect(spec(.logout).accepts(""));
     try std.testing.expect(!spec(.logout).accepts("a b"));
+    try std.testing.expect(spec(.mcp).accepts(""));
+    try std.testing.expect(spec(.mcp).accepts("reconnect work"));
+    try std.testing.expect(spec(.mcp).accepts("disable\twork "));
+    try std.testing.expect(!spec(.mcp).accepts("work"));
+    try std.testing.expect(!spec(.mcp).accepts("disable work now"));
+}
+
+test "the mcp text lists each server with its transport and state" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeMcp(&out.writer, &.{
+        .{ .id = "pipe", .transport = .stdio, .state = .not_connected },
+        .{ .id = "web-search", .transport = .http, .state = .connected },
+    });
+    try std.testing.expectEqualStrings(
+        \\MCP servers
+        \\  pipe        stdio  not connected
+        \\  web-search  http   connected
+    , out.written());
 }
 
 test "every command and alias appears in the hotkeys text" {

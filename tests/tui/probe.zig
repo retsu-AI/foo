@@ -18,6 +18,7 @@ pub fn main(init: std.process.Init) !void {
         .release = init.environ_map.get("FOO_TUI_TEST_LOGIN_RELEASE"),
     };
     var thinking: Thinking = .{ .models = &models };
+    var servers: Servers = .{};
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -46,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
         .auth = logins.interface(),
         .login = login.interface(),
         .thinking = thinking.interface(),
+        .mcp = servers.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -71,6 +73,8 @@ pub fn main(init: std.process.Init) !void {
             models.none_ready = true;
         } else if (std.mem.eql(u8, argument, "--no-config")) {
             options.config = null;
+        } else if (std.mem.eql(u8, argument, "--no-mcp")) {
+            options.mcp = null;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
             options.auth = null;
         } else if (std.mem.eql(u8, argument, "--no-login")) {
@@ -472,5 +476,38 @@ const Thinking = struct {
         if (self.fail) return .{ .failed = "the journal rejected the reasoning record" };
         self.models.current.reasoning = level;
         return .{ .model = self.models.current };
+    }
+};
+
+/// A scripted `tui.Mcp`: two servers that connect on reconnect, except `broken`, which fails.
+const Servers = struct {
+    rows: [3]tui.McpServer = .{
+        .{ .id = "pipe", .transport = .stdio, .state = .not_connected },
+        .{ .id = "web", .transport = .http, .state = .not_connected },
+        .{ .id = "broken", .transport = .stdio, .state = .not_connected },
+    },
+
+    fn interface(self: *Servers) tui.Mcp {
+        return .{ .context = self, .list_fn = list, .control_fn = control };
+    }
+
+    fn list(raw: *anyopaque, operation: foo.io.Context) foo.io.Error![]const tui.McpServer {
+        const self: *Servers = @ptrCast(@alignCast(raw));
+        try operation.check();
+        return &self.rows;
+    }
+
+    fn control(raw: *anyopaque, operation: foo.io.Context, id: []const u8, action: tui.McpAction) foo.io.Error!?tui.McpState {
+        const self: *Servers = @ptrCast(@alignCast(raw));
+        try operation.check();
+        const row = for (&self.rows) |*row| {
+            if (std.mem.eql(u8, row.id, id)) break row;
+        } else return null;
+        row.state = switch (action) {
+            .disable => .disabled,
+            .enable => if (row.state == .disabled) .not_connected else row.state,
+            .reconnect => if (row.state == .disabled) .disabled else if (std.mem.eql(u8, id, "broken")) .failed else .connected,
+        };
+        return row.state;
     }
 };

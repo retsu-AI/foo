@@ -890,6 +890,47 @@ pub const ConfigView = struct {
     }
 };
 
+/// The host side of `/mcp`: the session's configured servers and their peers.
+pub const McpView = struct {
+    session: *Session,
+    rows: std.ArrayList(tui.McpServer) = .empty,
+
+    pub fn deinit(self: *McpView) void {
+        self.rows.deinit(self.session.app.allocator);
+    }
+
+    pub fn interface(self: *McpView) tui.Mcp {
+        return .{ .context = self, .list_fn = list, .control_fn = control };
+    }
+
+    fn list(raw: *anyopaque, operation: io.Context) io.Error![]const tui.McpServer {
+        const self: *McpView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        self.rows.clearRetainingCapacity();
+        for (self.session.slots) |slot| try self.rows.append(self.session.app.allocator, .{
+            .id = slot.server.id,
+            .transport = switch (slot.server.transport) {
+                .stdio => .stdio,
+                .http => .http,
+            },
+            .state = sameTag(tui.McpState, slot.state()),
+        });
+        return self.rows.items;
+    }
+
+    fn control(raw: *anyopaque, operation: io.Context, id: []const u8, action: tui.McpAction) io.Error!?tui.McpState {
+        const self: *McpView = @ptrCast(@alignCast(raw));
+        const state = try self.session.controlPeer(operation, id, sameTag(PeerAction, action)) orelse return null;
+        return sameTag(tui.McpState, state);
+    }
+};
+
+fn sameTag(comptime T: type, value: anytype) T {
+    return switch (value) {
+        inline else => |tag| @field(T, @tagName(tag)),
+    };
+}
+
 /// The host side of `/logout`: the stored logins of the user configuration directory.
 pub const AuthView = struct {
     app: *App,

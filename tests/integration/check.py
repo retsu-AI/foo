@@ -812,6 +812,46 @@ class Production(unittest.TestCase):
         methods = [req["method"] for path, req in self.server.requests if path == "/modern"]
         self.assertEqual(methods.count("tools/call"), 1, methods)
 
+    def test_tui_mcp_lists_peer_states_and_disables_a_server(self):
+        marker = self.directory / "stdio-started"
+        server, _ = self.stdio_config(marker)
+        web = {"id": "web", "revision": MODERN, "transport": {"http": {"url": self.origin + "/modern"}}}
+        self.config(mcp_servers=[server, web], enabled_tools=["mcp_pipe_lookup"], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        peer.send("/mcp\r")
+        screen = "\n".join(peer.expect_visible("web   http   not connected"))
+        self.assertIn("pipe  stdio  not connected", screen)
+        self.assertFalse(marker.exists())
+
+        start = peer.mark()
+        peer.send("call mcp_pipe_lookup\r")
+        peer.expect("Completed  local/fixture", start=start)
+        peer.send("/mcp\r")
+        screen = "\n".join(peer.expect_visible("pipe  stdio  connected"))
+        self.assertIn("web   http   not connected", screen)
+
+        start = peer.mark()
+        peer.send("/mcp disable pipe\r")
+        peer.expect("pipe: disabled", start=start)
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        self.assertEqual(self.provider_requests()[-1].get("tools", []), [])
+        start = peer.mark()
+        peer.send("/mcp enable pipe\r")
+        peer.expect("pipe: not connected", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect pipe\r")
+        peer.expect("pipe: connected", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect nope\r")
+        peer.expect("unknown MCP server nope", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual([path for path, _ in self.server.requests if path == "/modern"], [])
+
     def test_tui_journals_the_launch_model_so_resume_keeps_the_provider(self):
         journal = self.directory / "journal"
         journal.mkdir(mode=0o700)

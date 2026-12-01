@@ -407,7 +407,7 @@ class NativeScenarios(unittest.TestCase):
     def test_tui_tab_completes_a_command_with_its_argument_space(self):
         peer = self.tui()
         start = peer.mark()
-        peer.send("/m")
+        peer.send("/mo")
         peer.expect("> /model [PROVIDER/MODEL]  switch models, or pick one", start=start)
         peer.expect("Tab completes, Enter runs, Esc dismisses", start=start)
         start = peer.mark()
@@ -439,7 +439,7 @@ class NativeScenarios(unittest.TestCase):
         screen = peer.expect_visible("Tab completes")
         joined = "\n".join(screen)
         for usage in ("> /model [PROVIDER/MODEL]", "  /quit", "  /hotkeys", "  /config", "  /logout [PROVIDER]",
-                      "  /login [PROVIDER]", "  /copy", "  /thinking [LEVEL]"):
+                      "  /login [PROVIDER]", "  /copy", "  /thinking [LEVEL]", "  /mcp [reconnect|enable|disable SERVER]"):
             self.assertIn(usage, joined, screen)
         start = peer.mark()
         peer.send(b"\x1b[B")
@@ -705,6 +705,32 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("history: 0 previous prompts", start=start)
         self.quit(peer)
 
+    def test_tui_mcp_lists_servers_and_controls_one(self):
+        peer = self.tui()
+        start = self.submit(peer, "/mcp")
+        peer.expect("MCP servers", start=start)
+        screen = peer.expect_visible("broken  stdio  not connected")
+        joined = "\n".join(screen)
+        for row in ("pipe    stdio  not connected", "web     http   not connected"):
+            self.assertIn(row, joined, screen)
+        start = self.submit(peer, "/mcp reconnect web")
+        peer.expect("web: connected", start=start)
+        start = self.submit(peer, "/mcp disable pipe")
+        peer.expect("pipe: disabled", start=start)
+        self.submit(peer, "/mcp reconnect pipe")
+        start = self.submit(peer, "/mcp")
+        peer.expect_visible("pipe    stdio  disabled")
+        start = self.submit(peer, "/mcp enable pipe")
+        peer.expect("pipe: not connected", start=start)
+        start = self.submit(peer, "/mcp reconnect broken")
+        peer.expect("broken: failed", start=start)
+        start = self.submit(peer, "/mcp")
+        peer.expect_visible("broken  stdio  failed")
+        screen = peer.expect_visible("web     http   connected")
+        start = self.submit(peer, "history")
+        peer.expect("history: 0 previous prompts", start=start)
+        self.quit(peer)
+
     def test_tui_login_reads_a_hidden_api_key_and_never_shows_it(self):
         key = "sk-FIXTURE-6f1d2c9e"
         with tempfile.TemporaryDirectory(prefix="foo-tui-login-") as directory:
@@ -810,6 +836,39 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("login for denied was not completed", start=start)
         start = self.submit(peer, "/login oauth")
         peer.expect("waiting for login", start=start)
+        self.quit(peer)
+
+    def test_tui_mcp_unknown_server_usage_busy_and_unavailable(self):
+        peer = self.tui()
+        start = self.submit(peer, "/mcp reconnect nope")
+        peer.expect("unknown MCP server nope", start=start)
+        start = self.submit(peer, "/mcp restart web")
+        peer.expect("usage: /mcp [reconnect|enable|disable SERVER]", start=start)
+        peer.expect("> /mcp restart web", start=start)
+        peer.send(b"\x7f" * len("/mcp restart web"))
+        start = self.submit(peer, "/mcp web")
+        peer.expect("> /mcp web", start=start)
+        peer.expect_visible("usage: /mcp [reconnect|enable|disable SERVER]")
+        peer.send(b"\x7f" * len("/mcp web"))
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/mcp")
+        peer.expect("busy  fixture/fixture", start=start)
+        peer.expect("> /mcp", start=start)
+        peer.send(b"\x7f" * len("/mcp"))
+        start = self.submit(peer, "/mcp reconnect web")
+        peer.expect("> /mcp reconnect web", start=start)
+        peer.expect_visible("busy  fixture/fixture")
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
+        peer.send(b"\x7f" * len("/mcp reconnect web"))
+        start = self.submit(peer, "/mcp")
+        peer.expect("MCP servers", start=start)
+        peer.expect_visible("web     http   not connected")
+        self.quit(peer)
+        peer = self.tui("--no-mcp")
+        start = self.submit(peer, "/mcp")
+        peer.expect("MCP is unavailable", start=start)
         self.quit(peer)
 
 

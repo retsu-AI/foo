@@ -29,7 +29,7 @@ The host supplies each capability as a function-pointer interface on `tui.Option
 | `/logout [provider]` | provider id | refuse | `auth.Store.remove`; bare `/logout` opens the `/model` picker over the stored logins and Enter removes one | T01 |
 | `/login [provider]` | provider id | refuse | `auth.Store.put` after a hidden-input API key or an OAuth flow off the render loop | T02 |
 | `/thinking [level]` | level | refuse | `foo.config.Reasoning` on the model, written per family by `request.zig`, journaled as a `reasoning` record and restored on `--resume`; Anthropic refuses `minimal` and `xhigh` | T02 |
-| `/mcp` | none | refuse | configured servers with connection state, and a peer control API for reconnect, enable, disable, and exposure | T02 |
+| `/mcp [reconnect\|enable\|disable server]` | none, or an action and a server id | refuse | configured servers with connection state, and a peer control API for reconnect, enable, and disable | T02 |
 | `/reload` | none | refuse | re-resolve configuration and rebind the session | T02 |
 | `/copy` | none | allow | the last assistant message to the clipboard with OSC 52; terminals send no acknowledgement, so `copied` means the bytes were written | T02 |
 | `/new` | none | refuse | close the journal, create another, reset history | T03 |
