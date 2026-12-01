@@ -481,7 +481,7 @@ class Cli(unittest.TestCase):
         self.write_config(session={"directory": str(directory)})
         call = {"id": "pending", "name": "mark", "arguments_json": "{}"}
         records = [
-            {"header": {"version": 1, "config_identity": "fixture"}},
+            {"header": {"version": 2, "config_identity": "fixture"}},
             {"message": {"role": "user", "blocks": [{"text": "first"}]}},
             {"message": {"role": "assistant", "blocks": [{"tool_call": call}]}},
             {"dispatch_intent": {"call": call, "declaration": {

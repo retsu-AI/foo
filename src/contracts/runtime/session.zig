@@ -227,9 +227,10 @@ pub const Session = struct {
             .max_artifacts = limit.max_artifacts,
         };
         const settings = self.settings.runtime;
+        // The model is a journal record since format 2, so the identity covers only what must
+        // still match on resume: the working directory.
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        const endpoint = std.mem.sliceTo(settings.model.endpoint, '?');
-        for ([_][]const u8{ @tagName(settings.model.family), endpoint, settings.model.id, settings.cwd }) |part| {
+        for ([_][]const u8{settings.cwd}) |part| {
             var size: [8]u8 = undefined;
             std.mem.writeInt(u64, &size, part.len, .little);
             hash.update(&size);

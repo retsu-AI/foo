@@ -16,9 +16,15 @@ uncertain_bytes: usize = 0,
 phase: enum { initial, active, finished } = .initial,
 interrupted: bool = false,
 batch: ?Batch = null,
+model: ?OwnedModel = null,
 
 const OwnedMessage = struct {
     message: provider.Message,
+    arena: std.heap.ArenaAllocator,
+};
+
+const OwnedModel = struct {
+    selection: foo.session.ModelSelection,
     arena: std.heap.ArenaAllocator,
 };
 
@@ -48,12 +54,14 @@ pub fn deinit(self: *History, allocator: Allocator) void {
     if (self.pendingChildId()) |id| allocator.free(id);
     for (self.uncertain_ids.items) |id| allocator.free(id);
     self.uncertain_ids.deinit(allocator);
+    if (self.model) |*model| model.arena.deinit();
 }
 
 pub fn accept(self: *History, allocator: Allocator, limit: usize, record: Record) Error!void {
     switch (record) {
         .header => return error.InvalidRecord,
         .message => |message| try self.acceptMessage(allocator, limit, message),
+        .model => |selection| try self.acceptModel(allocator, limit, selection),
         .dispatch_intent => |intent| {
             const expected = self.currentCall() orelse return error.InvalidRecord;
             const batch = &self.batch.?;
@@ -128,6 +136,24 @@ fn acceptMessage(self: *History, allocator: Allocator, limit: usize, message: pr
             .cursor = nextCall(owned.message.blocks, 0).?,
         };
     }
+}
+
+fn acceptModel(self: *History, allocator: Allocator, limit: usize, selection: foo.session.ModelSelection) Error!void {
+    if (self.uncertain_ids.items.len != 0 or self.pendingIntent() != null or
+        !foo.config.validId(selection.provider, .provider) or !foo.config.validId(selection.id, .model))
+        return error.InvalidRecord;
+    const bytes = @sizeOf(OwnedModel) +| selection.provider.len +| selection.id.len;
+    const start_bytes = if (self.batch) |batch| batch.start_bytes else self.context_bytes;
+    if (bytes > limit -| start_bytes -| self.uncertain_bytes) return error.LimitExceeded;
+    // An undispatched batch can only be left by a run that stopped before its tool ran. Like a new
+    // prompt, the switch abandons it so the next turn starts from a complete conversation.
+    self.discardBatch();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const provider_id = try arena.allocator().dupe(u8, selection.provider);
+    const id = try arena.allocator().dupe(u8, selection.id);
+    if (self.model) |*previous| previous.arena.deinit();
+    self.model = .{ .arena = arena, .selection = .{ .provider = provider_id, .id = id } };
 }
 
 fn acceptResult(self: *History, allocator: Allocator, limit: usize, result: foo.tool.Result) Error!void {
@@ -295,5 +321,9 @@ pub fn recovery(self: *const History, allocator: Allocator, sequence: u64) error
         .uncertain_call_ids = ids,
         .last_sequence = sequence,
         .interrupted = self.phase == .active or self.interrupted or ids.len != 0,
+        .model = if (self.model) |model| .{
+            .provider = try allocator.dupe(u8, model.selection.provider),
+            .id = try allocator.dupe(u8, model.selection.id),
+        } else null,
     };
 }

@@ -637,7 +637,7 @@ test "unsupported version and duplicate sequence fail even with valid checksums"
     try tmp.dir.writeFile(native, .{ .sub_path = journal_path, .data = bytes });
     try fails(error.UnsupportedVersion, journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{}));
 
-    header[version] = '1';
+    header[version] = '2';
     try updateChecksum(header);
     const record = bytes[end + 1 .. bytes.len - 1];
     const sequence_field = "\"sequence\":";
@@ -646,6 +646,93 @@ test "unsupported version and duplicate sequence fail even with valid checksums"
     try updateChecksum(record);
     try tmp.dir.writeFile(native, .{ .sub_path = journal_path, .data = bytes });
     try fails(error.CorruptHistory, journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{}));
+}
+
+test "a model record is the recorded selection and survives reopen" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var store = try journal.Store.create(allocator, native, tmp.dir, fixture.identity, .{});
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try equal(null, (try store.load(arena.allocator(), operation)).model);
+        try fixture.begin(&store, operation);
+        _ = try store.commit(operation, fixture.intent);
+        _ = try store.commit(operation, .{ .tool_result = fixture.result });
+        _ = try store.commit(operation, fixture.outcome);
+        var provider = "zai".*;
+        var id = "glm-5.3".*;
+        try equal(@as(u64, 7), try store.commit(operation, .{ .model = .{ .provider = &provider, .id = &id } }));
+        @memset(&provider, 'x');
+        @memset(&id, 'x');
+        const selected = (try store.load(arena.allocator(), operation)).model.?;
+        try strings("zai", selected.provider);
+        try strings("glm-5.3", selected.id);
+        _ = try store.commit(operation, .{ .model = .{ .provider = "deepseek", .id = "deepseek-flash" } });
+    }
+    var reopened = try journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{});
+    defer reopened.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const history = try reopened.load(arena.allocator(), operation);
+    try equal(@as(usize, 3), history.messages.len);
+    try expect(!history.interrupted);
+    try strings("deepseek", history.model.?.provider);
+    try strings("deepseek-flash", history.model.?.id);
+}
+
+test "a model record is rejected while a dispatch is pending and with blank ids" {
+    var store = try journal.Store.initMemory(allocator, fixture.identity, .{});
+    defer store.deinit();
+    try fails(error.InvalidRecord, store.commit(operation, .{ .model = .{ .provider = "", .id = "m" } }));
+    try fails(error.InvalidRecord, store.commit(operation, .{ .model = .{ .provider = "p", .id = "" } }));
+    try fails(error.InvalidRecord, store.commit(operation, .{ .model = .{ .provider = "a/b", .id = "m" } }));
+    try fixture.begin(&store, operation);
+    _ = try store.commit(operation, fixture.intent);
+    try fails(error.InvalidRecord, store.commit(operation, .{ .model = .{ .provider = "p", .id = "m" } }));
+    _ = try store.commit(operation, .{ .tool_result = fixture.result });
+    _ = try store.commit(operation, fixture.outcome);
+    _ = try store.commit(operation, .{ .model = .{ .provider = "p", .id = "m" } });
+}
+
+test "a model record abandons a tool batch that was never dispatched" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var store = try journal.Store.create(allocator, native, tmp.dir, fixture.identity, .{});
+        defer store.deinit();
+        try fixture.begin(&store, operation);
+        _ = try store.commit(operation, .{ .model = .{ .provider = "p", .id = "m" } });
+    }
+    var store = try journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{});
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const recovery = try store.load(arena.allocator(), operation);
+    try strings("m", recovery.model.?.id);
+    try equal(@as(usize, 0), recovery.uncertain_call_ids.len);
+    for (recovery.messages) |message| for (message.blocks) |block| try expect(block != .tool_call);
+}
+
+test "a version 1 journal is unsupported" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var store = try journal.Store.create(allocator, native, tmp.dir, fixture.identity, .{});
+        defer store.deinit();
+        _ = try store.commit(operation, fixture.prompt);
+    }
+    const bytes = try tmp.dir.readFileAlloc(native, journal_path, allocator, .limited(8192));
+    defer allocator.free(bytes);
+    const end = std.mem.findScalar(u8, bytes, '\n') orelse return error.MissingHeader;
+    const header = bytes[0..end];
+    const version_field = "\"version\":2";
+    const version = (std.mem.find(u8, header, version_field) orelse return error.MissingVersion) + version_field.len - 1;
+    header[version] = '1';
+    try updateChecksum(header);
+    try tmp.dir.writeFile(native, .{ .sub_path = journal_path, .data = bytes });
+    try fails(error.UnsupportedVersion, journal.Store.open(allocator, native, tmp.dir, fixture.identity, .{}));
 }
 
 test "bounded scanner reads a frame across chunks and the total journal limit preserves it" {

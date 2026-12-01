@@ -20,6 +20,7 @@ const WirePayload = struct {
         tool_result: foo.tool.Result,
         nested_tool: session.NestedTool,
         finished: foo.events.Outcome,
+        model: session.ModelSelection,
     },
 };
 
