@@ -345,7 +345,7 @@ pub const Session = struct {
                     .timeout_ms = custom.timeout_ms,
                 });
                 break;
-            } else try remote_aliases.append(scratch, name);
+            } else if (!self.onlyDisabled(name)) try remote_aliases.append(scratch, name);
         }
         var local: ?tools.Registry = null;
         defer if (local) |*registry| registry.deinit();
@@ -406,11 +406,65 @@ pub const Session = struct {
     fn openPeers(self: *Session, scratch: alloc, operation: io.Context, aliases: []const []const u8) io.Error![]const *Peer {
         var peers: std.ArrayList(*Peer) = .empty;
         for (self.slots) |*slot| {
-            if (!suppliesTool(slot.server, aliases)) continue;
+            if (slot.link == .disabled or !suppliesTool(slot.server, aliases)) continue;
             try peers.append(scratch, try self.connect(operation, slot));
         }
         if (peers.items.len == 0) return error.InvalidInput;
         return peers.items;
+    }
+
+    /// Whether every server that may supply `alias` is disabled, so the run goes without it.
+    fn onlyDisabled(self: *const Session, alias: []const u8) bool {
+        var disabled = false;
+        for (self.slots) |slot| {
+            if (!mcp.catalog.maySupplyAlias(slot.server.id, alias)) continue;
+            if (slot.link != .disabled) return false;
+            disabled = true;
+        }
+        return disabled;
+    }
+
+    /// Applies `action` to the server `id` and returns its new state, or null for an unknown id.
+    /// `reconnect` closes the peer and opens it now; a disabled server stays disabled. `disable`
+    /// closes the peer and keeps its tools out of later runs; `enable` lets the next run open it.
+    pub fn controlPeer(self: *Session, operation: io.Context, id: []const u8, action: PeerAction) io.Error!?PeerState {
+        const slot = for (self.slots) |*slot| {
+            if (std.mem.eql(u8, slot.server.id, id)) break slot;
+        } else return null;
+        switch (action) {
+            .enable => if (slot.link == .disabled) {
+                slot.link = .closed;
+            },
+            .disable => {
+                try self.closeSlot(operation, slot);
+                slot.link = .disabled;
+            },
+            .reconnect => if (slot.link != .disabled) {
+                try self.closeSlot(operation, slot);
+                _ = self.connect(operation, slot) catch |err| switch (err) {
+                    error.Cancelled, error.OutOfMemory => |e| return e,
+                    else => {},
+                };
+            },
+        }
+        return slot.state();
+    }
+
+    /// Closes every open peer, so the next run or reconnect opens it again. Disabled stays.
+    pub fn closePeers(self: *Session, operation: io.Context) io.Error!void {
+        var failure: ?io.Error = null;
+        for (self.slots) |*slot| self.closeSlot(operation, slot) catch |err| {
+            failure = err;
+        };
+        if (failure) |err| return err;
+    }
+
+    fn closeSlot(self: *Session, operation: io.Context, slot: *Slot) io.Error!void {
+        if (slot.link == .failed) slot.link = .closed;
+        const shield = operation.io.swapCancelProtection(.blocked);
+        defer _ = operation.io.swapCancelProtection(shield);
+        const token: io.Cancellation = .{};
+        try slot.close(self.app.allocator, cleanupContext(operation, &token, self.settings.launch.process.cleanup_ms));
     }
 
     fn connect(self: *Session, operation: io.Context, slot: *Slot) io.Error!*Peer {
@@ -436,13 +490,14 @@ pub const Session = struct {
 };
 
 pub const PeerState = enum { not_connected, connected, failed, disabled };
+pub const PeerAction = enum { reconnect, enable, disable };
 
 /// A configured MCP server and its peer. The server borrows from the session's settings.
-const Slot = struct {
+pub const Slot = struct {
     server: foo.config.McpServer,
     link: union(enum) { closed, open: *Peer, failed, disabled } = .closed,
 
-    fn state(self: Slot) PeerState {
+    pub fn state(self: Slot) PeerState {
         return switch (self.link) {
             .closed => .not_connected,
             .failed => .failed,
@@ -1008,4 +1063,36 @@ test "a slot reports the state of its peer" {
     try std.testing.expectEqual(PeerState.connected, open.state());
     peer.client.expired.store(true, .release);
     try std.testing.expectEqual(PeerState.failed, open.state());
+}
+
+test "control enables and disables a peer, and a disabled server's tools leave the run" {
+    const server: foo.config.McpServer = .{ .id = "work", .transport = .{ .http = .{ .url = "https://work.invalid/mcp" } } };
+    const other: foo.config.McpServer = .{ .id = "other", .transport = .{ .http = .{ .url = "https://other.invalid/mcp" } } };
+    var slots = [_]Slot{ .{ .server = server }, .{ .server = other } };
+    var app: App = .{ .allocator = std.testing.allocator, .environ = undefined, .authentication = undefined, .native = .{} };
+    var session: Session = undefined;
+    session.app = &app;
+    session.slots = &slots;
+    session.settings.launch = .{};
+    const cancellation: io.Cancellation = .{};
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    const operation: io.Context = .{ .io = std.testing.io, .cancellation = &cancellation, .clock = .{ .context = &app, .now_fn = Clock.now } };
+
+    try std.testing.expectEqual(null, try session.controlPeer(operation, "nope", .disable));
+    try std.testing.expect(!session.onlyDisabled("mcp_work_lookup"));
+    try std.testing.expectEqual(PeerState.disabled, (try session.controlPeer(operation, "work", .disable)).?);
+    try std.testing.expectEqual(PeerState.disabled, (try session.controlPeer(operation, "work", .reconnect)).?);
+    try std.testing.expect(session.onlyDisabled("mcp_work_lookup"));
+    try std.testing.expect(!session.onlyDisabled("mcp_other_lookup"));
+    try std.testing.expect(!session.onlyDisabled("mcp_nobody_lookup"));
+    try std.testing.expectEqual(PeerState.not_connected, (try session.controlPeer(operation, "work", .enable)).?);
+    try std.testing.expectEqual(PeerState.not_connected, (try session.controlPeer(operation, "work", .enable)).?);
+    try std.testing.expect(!session.onlyDisabled("mcp_work_lookup"));
+    slots[1].link = .failed;
+    try session.closePeers(operation);
+    try std.testing.expectEqual(PeerState.not_connected, slots[1].state());
 }
