@@ -213,6 +213,8 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         return cli.Exit.fromError(err);
     };
     defer switcher.deinit();
+    var config_view = runtime.ConfigView.init(session);
+    defer config_view.deinit();
     const selected = std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ settings.selected.provider, settings.selected.model }) catch {
         report(operation.io, "OutOfMemory");
         return .host;
@@ -231,6 +233,7 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         .environ = app.environ,
         .selected = selected,
         .models = switcher.interface(),
+        .config = config_view.interface(),
     } }) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);

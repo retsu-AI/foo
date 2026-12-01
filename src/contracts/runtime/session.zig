@@ -745,3 +745,31 @@ pub const ModelSwitcher = struct {
         return std.fmt.allocPrint(self.retained.allocator(), "{s}: {s}", .{ what, path });
     }
 };
+
+/// The host side of `/config`: the session's effective configuration, redacted.
+pub const ConfigView = struct {
+    session: *Session,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(session: *Session) ConfigView {
+        return .{ .session = session, .arena = .init(session.app.allocator) };
+    }
+
+    pub fn deinit(self: *ConfigView) void {
+        self.arena.deinit();
+    }
+
+    pub fn interface(self: *ConfigView) tui.Config {
+        return .{ .context = self, .json_fn = json };
+    }
+
+    fn json(raw: *anyopaque, operation: io.Context) io.Error![]const u8 {
+        const self: *ConfigView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        _ = self.arena.reset(.retain_capacity);
+        return configuration.effectiveJson(self.arena.allocator(), self.session.settings) catch |err| switch (err) {
+            error.InvalidConfiguration, error.InvalidJson, error.UnsupportedVersion => error.Unavailable,
+            else => |shared| shared,
+        };
+    }
+};

@@ -35,6 +35,13 @@ pub const Models = struct {
     favorite_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
 };
 
+/// The host side of `/config`.
+pub const Config = struct {
+    context: *anyopaque,
+    /// The effective configuration with secrets redacted.
+    json_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const u8,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -46,17 +53,20 @@ pub const Options = struct {
     /// `provider/id` behind `input.settings.model`, shown in the status row.
     selected: []const u8 = "",
     models: ?Models = null,
+    config: ?Config = null,
 };
 
 const selected_capacity = 256;
 
-const Command = enum { model };
+const Command = enum { model, quit, hotkeys, config };
 
 const Spec = struct {
     command: Command,
     /// The name, then its aliases.
     names: []const []const u8,
+    /// The name and its argument, as the usage notice and `/hotkeys` show it.
     usage: []const u8,
+    summary: []const u8,
     busy: enum { allow, refuse },
     argument: enum { none, one_token },
 
@@ -69,7 +79,10 @@ const Spec = struct {
 };
 
 const commands = [_]Spec{
-    .{ .command = .model, .names = &.{"/model"}, .usage = "usage: /model [PROVIDER/MODEL]", .busy = .refuse, .argument = .one_token },
+    .{ .command = .model, .names = &.{"/model"}, .usage = "/model [PROVIDER/MODEL]", .summary = "switch models, or pick one", .busy = .refuse, .argument = .one_token },
+    .{ .command = .quit, .names = &.{ "/quit", "/exit" }, .usage = "/quit", .summary = "leave foo", .busy = .allow, .argument = .none },
+    .{ .command = .hotkeys, .names = &.{"/hotkeys"}, .usage = "/hotkeys", .summary = "list keys and commands", .busy = .allow, .argument = .none },
+    .{ .command = .config, .names = &.{"/config"}, .usage = "/config", .summary = "show the effective configuration, secrets redacted", .busy = .allow, .argument = .none },
 };
 
 comptime {
@@ -255,11 +268,17 @@ const Ui = struct {
         if (self.editor.items.len == 0) return;
         if (parseCommand(self.editor.items)) |parsed| {
             const entry = spec(parsed.command);
-            if (!entry.accepts(parsed.rest)) return self.warn(entry.usage);
+            if (!entry.accepts(parsed.rest))
+                return self.warn(std.fmt.bufPrint(&self.reason, "usage: {s}", .{entry.usage}) catch entry.usage);
             if (entry.busy == .refuse and self.active != null) return self.warn("busy");
-            return switch (parsed.command) {
-                .model => self.runModelCommand(parsed.rest),
-            };
+            switch (parsed.command) {
+                .model => return self.runModelCommand(parsed.rest),
+                .quit => self.quit = true,
+                .hotkeys => try self.hotkeys(),
+                .config => try self.showConfig(),
+            }
+            self.clearEditor();
+            return;
         }
         if (self.active != null) return;
         if (self.history_incomplete) {
@@ -304,6 +323,29 @@ const Ui = struct {
         }
     }
 
+    fn clearEditor(self: *Ui) void {
+        self.editor.clearRetainingCapacity();
+        self.cursor = 0;
+    }
+
+    /// Text for the transcript pane only. History, the journal, and the model never see it.
+    fn hostText(self: *Ui, bytes: []const u8) foo.io.Error!void {
+        try self.log.add(.host, "", bytes);
+        self.frame.scroll = 0;
+    }
+
+    fn hotkeys(self: *Ui) foo.io.Error!void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        writeHotkeys(&out.writer, self.options.settings.keys) catch return error.OutOfMemory;
+        try self.hostText(out.written());
+    }
+
+    fn showConfig(self: *Ui) foo.io.Error!void {
+        const host = self.options.config orelse return self.warn("configuration is unavailable");
+        try self.hostText(try host.json_fn(host.context, self.operation));
+    }
+
     /// `/model` with no argument opens the picker; with one it switches directly.
     fn runModelCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
         const models = self.options.models orelse {
@@ -317,8 +359,7 @@ const Ui = struct {
             return;
         }
         @memcpy(selection[0..argument.len], argument);
-        self.editor.clearRetainingCapacity();
-        self.cursor = 0;
+        self.clearEditor();
         if (argument.len != 0) return self.switchModel(models, selection[0..argument.len]);
         const all = try models.list_fn(models.context, self.operation);
         var picker: Picker = .{ .items = .{ .model = all } };
@@ -561,6 +602,43 @@ const Ui = struct {
     }
 };
 
+/// The `/hotkeys` text: the configured keys, the fixed ones, then the registry.
+fn writeHotkeys(writer: *std.Io.Writer, bindings: @FieldType(config.Tui, "keys")) std.Io.Writer.Error!void {
+    const keys_shown = [_][2][]const u8{
+        .{ @tagName(bindings.submit), "submit the prompt" },
+        .{ @tagName(bindings.newline), "insert a newline" },
+        .{ @tagName(bindings.cancel), "cancel the run" },
+        .{ @tagName(bindings.quit), "quit" },
+        .{ "page up, page down", "scroll the transcript" },
+        .{ "arrows, home, end", "move in the editor or the picker" },
+        .{ "ctrl+f", "toggle a favorite in the model picker" },
+        .{ "escape", "close the picker" },
+    };
+    var labels: [commands.len][64]u8 = undefined;
+    var names: [commands.len][]const u8 = undefined;
+    var width: usize = 0;
+    for (keys_shown) |row| width = @max(width, row[0].len);
+    for (commands, 0..) |entry, index| {
+        var label: std.Io.Writer = .fixed(&labels[index]);
+        try label.writeAll(entry.usage);
+        for (entry.names[1..]) |alias| try label.print(", {s}", .{alias});
+        names[index] = label.buffered();
+        width = @max(width, names[index].len);
+    }
+    try writer.writeAll("Keys");
+    for (keys_shown) |row| {
+        try writer.print("\n  {s}", .{row[0]});
+        try writer.splatByteAll(' ', width + 2 - row[0].len);
+        try writer.writeAll(row[1]);
+    }
+    try writer.writeAll("\nCommands");
+    for (commands, names) |entry, name| {
+        try writer.print("\n  {s}", .{name});
+        try writer.splatByteAll(' ', width + 2 - name.len);
+        try writer.writeAll(entry.summary);
+    }
+}
+
 fn expectCommand(line: []const u8, command: Command, rest: []const u8) !void {
     const parsed = parseCommand(line) orelse return error.TestExpectedCommand;
     try std.testing.expectEqual(command, parsed.command);
@@ -576,12 +654,33 @@ test "a command is the first token when it is a registered name" {
     try std.testing.expectEqual(null, parseCommand("/modelx"));
     try std.testing.expectEqual(null, parseCommand("say /model"));
     try std.testing.expectEqual(null, parseCommand("/usr/bin/env is a path"));
+    try expectCommand("/quit", .quit, "");
+    try expectCommand("/exit", .quit, "");
+    try expectCommand(" /hotkeys", .hotkeys, "");
+    try expectCommand("/config now", .config, "now");
+    try std.testing.expectEqual(null, parseCommand("/exits"));
+    try std.testing.expectEqual(null, parseCommand("/"));
 }
 
 test "the registry decides which arguments a command takes" {
     try std.testing.expect(spec(.model).accepts(""));
     try std.testing.expect(spec(.model).accepts("pb/m2"));
     try std.testing.expect(!spec(.model).accepts("a b"));
+    try std.testing.expect(spec(.quit).accepts(""));
+    try std.testing.expect(!spec(.quit).accepts("now"));
+    try std.testing.expect(!spec(.config).accepts("x"));
+}
+
+test "every command and alias appears in the hotkeys text" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeHotkeys(&out.writer, .{ .submit = .@"ctrl+enter" });
+    const written = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, written, "ctrl+enter") != null);
+    for (commands) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, written, entry.usage) != null);
+        for (entry.names) |name| try std.testing.expect(std.mem.indexOf(u8, written, name) != null);
+    }
 }
 
 fn lineStart(bytes: []const u8, cursor: usize) usize {

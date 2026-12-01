@@ -36,6 +36,7 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .selected = "fixture/fixture",
         .models = models.interface(),
+        .config = .{ .context = &fixture, .json_fn = configJson },
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -57,6 +58,8 @@ pub fn main(init: std.process.Init) !void {
             models.unwritable = true;
         } else if (std.mem.eql(u8, argument, "--no-ready-models")) {
             models.none_ready = true;
+        } else if (std.mem.eql(u8, argument, "--no-config")) {
+            options.config = null;
         } else return error.InvalidArgument;
     }
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
@@ -74,6 +77,11 @@ pub fn main(init: std.process.Init) !void {
 fn now(context: *anyopaque) u64 {
     const io: *std.Io = @ptrCast(@alignCast(context));
     return @intCast(@max(0, std.Io.Clock.awake.now(io.*).toMilliseconds()));
+}
+
+fn configJson(_: *anyopaque, operation: foo.io.Context) foo.io.Error![]const u8 {
+    try operation.check();
+    return "{\n  \"selected\": {\n    \"provider\": \"fixture\",\n    \"model\": \"fixture\"\n  },\n  \"credential\": \"[redacted]\"\n}";
 }
 
 const declarations = [_]foo.tool.Declaration{.{

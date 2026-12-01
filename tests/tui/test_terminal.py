@@ -403,6 +403,63 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("model switching is unavailable", start=start)
         self.quit(peer)
 
+    def test_tui_quit_and_exit_restore_the_terminal(self):
+        for command in ("/quit", "/exit"):
+            with self.subTest(command=command):
+                peer = self.tui()
+                self.submit(peer, command)
+                self.restored(peer)
+                if not IS_WINDOWS:
+                    peer.expect(b"\x1b[?1049l")
+
+    def test_tui_quit_while_a_run_is_active(self):
+        peer = self.tui()
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        self.submit(peer, "/exit")
+        self.restored(peer)
+
+    def test_tui_zero_argument_command_with_an_argument_is_usage(self):
+        peer = self.tui()
+        start = self.submit(peer, "/quit now")
+        peer.expect("usage: /quit  fixture/fixture", start=start)
+        peer.expect("> /quit now", start=start)
+        self.quit(peer)
+
+    @unittest.skipIf(IS_WINDOWS, "this fixture spells Ctrl+Enter as xterm enhanced input")
+    def test_tui_hotkeys_lists_keys_and_commands_as_host_text(self):
+        peer = self.tui("--keys", columns=100, rows=30)
+        peer.send("/hotkeys")
+        peer.send(b"\x1b[13;5u")
+        screen = peer.expect_visible("Commands")
+        joined = "\n".join(screen)
+        for text in ("ctrl+enter", "submit the prompt", "page up, page down", "escape",
+                     "/model [PROVIDER/MODEL]", "/quit, /exit", "/hotkeys", "/config"):
+            self.assertIn(text, joined, screen)
+        self.quit(peer, b"\x03")
+
+    def test_tui_config_is_host_text_the_model_never_sees(self):
+        peer = self.tui()
+        start = self.submit(peer, "/config")
+        peer.expect('"credential": "[redacted]"', start=start)
+        start = self.submit(peer, "history")
+        peer.expect("history: 0 previous prompts", start=start)
+        self.quit(peer)
+
+    def test_tui_config_runs_while_busy_and_reports_unavailable(self):
+        peer = self.tui()
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/config")
+        peer.expect('"provider": "fixture"', start=start)
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
+        self.quit(peer)
+        peer = self.tui("--no-config")
+        start = self.submit(peer, "/config")
+        peer.expect("configuration is unavailable", start=start)
+        self.quit(peer)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

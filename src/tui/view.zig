@@ -14,7 +14,8 @@ const entries_count = 256;
 const entries_bytes = 256 * 1024;
 const entry_bytes = 16 * 1024;
 
-pub const Style = enum { normal, assistant, tool, @"error", status };
+/// `host` is text the TUI writes itself. It is never sent to the model and never journaled.
+pub const Style = enum { normal, assistant, tool, @"error", status, host };
 const Row = struct {
     bytes: [row_bytes]u8 = undefined,
     length: usize = 0,
@@ -384,7 +385,7 @@ pub const Frame = struct {
                             .assistant => theme.assistant,
                             .tool => theme.tool,
                             .@"error" => theme.@"error",
-                            .status => theme.status,
+                            .status, .host => theme.status,
                         };
                         if (color != .default) try print(a, output, "\x1b[{d}m", .{sgr(color)});
                         try output.appendSlice(a, row.visible());
