@@ -24,7 +24,7 @@ The host supplies each capability as a function-pointer interface on `tui.Option
 | `/quit`, `/exit` | none | allow | set `Ui.quit` | T01 |
 | `/hotkeys` | none | allow | `Options.settings.keys`, the fixed keys, and the registry | T01 |
 | `/config` | none | allow | redacted effective configuration as JSON | T01 |
-| `/logout [provider]` | provider id | refuse | `auth.Store.remove`, or the `foo auth list` rows | T01 |
+| `/logout [provider]` | provider id | refuse | `auth.Store.remove`; bare `/logout` opens the `/model` picker over the stored logins and Enter removes one | T01 |
 | `/login [provider]` | provider id | refuse | `auth.Store.put` after a hidden-input API key or an OAuth flow off the render loop | T02 |
 | `/thinking [level]` | level | refuse | a typed reasoning level on the model, patched per family, journaled | T02 |
 | `/mcp` | none | refuse | configured servers with connection state, and a peer control API for reconnect, enable, disable, and exposure | T02 |
