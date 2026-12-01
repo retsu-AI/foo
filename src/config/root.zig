@@ -26,6 +26,9 @@ pub const Layer = struct {
 };
 pub const ModelPatch = struct {
     selection: ?[]const u8 = null,
+    /// Whether `selection` may name a model its user provider does not list. `--model` allows an
+    /// ad hoc id under an existing provider; the TUI switch requires a listed one.
+    ad_hoc: bool = true,
     provider: ?[]const u8 = null,
     /// The bare PROVIDER of `foo models`. Selects like `provider` and must agree with it.
     filter: ?[]const u8 = null,

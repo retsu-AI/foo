@@ -609,6 +609,34 @@ test "typed CLI selects existing or ad hoc models and prefers qualified selectio
     }
 }
 
+test "a listed-only selection rejects an ad hoc id on a user provider and keeps a built-in's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var call: Request = .{};
+    const layers: []const config.Layer = &.{.{ .source = .file, .data = .{ .json = minimal_model } }};
+    try std.testing.expectError(error.InvalidConfiguration, call.resolve(arena.allocator(), .{
+        .cwd = invocation_cwd,
+        .layers = layers,
+        .model_patch = .{ .selection = "demo/another", .ad_hoc = false },
+    }));
+    const diagnostic = call.diagnostic.?;
+    try same("model", diagnostic.path);
+    try expect(diagnostic.reason == .invalid_value);
+    try equal(foo.config.Source.command_line, diagnostic.source);
+    const listed = try call.resolve(arena.allocator(), .{
+        .cwd = invocation_cwd,
+        .layers = layers,
+        .model_patch = .{ .selection = "demo/explicit-model", .ad_hoc = false },
+    });
+    try same("explicit-model", listed.runtime.model.id);
+    const builtin_any = try call.resolve(arena.allocator(), .{
+        .cwd = invocation_cwd,
+        .layers = layers,
+        .model_patch = .{ .selection = "deepseek/unlisted-model", .ad_hoc = false },
+    });
+    try same("unlisted-model", builtin_any.runtime.model.id);
+}
+
 test "--provider and a qualified --model must name the same provider" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

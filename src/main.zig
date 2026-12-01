@@ -119,11 +119,7 @@ fn otherFrontend(operation: foo.io.Context, app: *runtime.App, cwd: []const u8, 
             return cli.authFailure(allocator, operation, .{ .input = .stdin(), .output = .stdout(), .diagnostic = .stderr() }, app.authentication.store, failure);
         }
         if (diagnostic) |detail| {
-            var message: [1024]u8 = undefined;
-            report(operation.io, std.fmt.bufPrint(&message, "config {s} from {s} at {s}{s}{s}", .{
-                @tagName(detail.reason),                  @tagName(detail.source),  detail.path,
-                if (detail.message != null) ": " else "", detail.message orelse "",
-            }) catch "configuration is invalid");
+            report(operation.io, cli.describeDiagnostic(allocator, detail) catch "configuration is invalid");
         } else report(operation.io, @errorName(err));
         return switch (err) {
             error.InvalidConfiguration, error.InvalidJson, error.UnsupportedVersion => .usage,

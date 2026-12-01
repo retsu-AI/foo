@@ -169,10 +169,8 @@ pub fn execute(
                 report(streams, operation.io, "{s}", .{message});
                 return .usage;
             }
-            report(streams, operation.io, "config {s} from {s} at {s}{s}{s}", .{
-                @tagName(detail.reason),                  @tagName(detail.source),  detail.path,
-                if (detail.message != null) ": " else "", detail.message orelse "",
-            });
+            const message = describeDiagnostic(a, detail) catch return failed(streams, operation, error.OutOfMemory);
+            report(streams, operation.io, "{s}", .{message});
             return if (err == error.LimitExceeded) .limit else .usage;
         }
         return switch (err) {
@@ -433,28 +431,39 @@ pub fn missingCredential(a: std.mem.Allocator, operation: foo.io.Context, model:
 pub fn checkCredentials(a: std.mem.Allocator, operation: foo.io.Context, streams: Streams, model: foo.config.Model, resolver: *const auth.Resolver) ?Exit {
     const missing = missingCredential(a, operation, model, resolver) catch |err|
         return authFailure(a, operation, streams, resolver.store, err);
-    return switch (missing orelse return null) {
-        .environment => |name| missingEnvironment(streams, operation, name),
-        .auth => |id| missingLogin(a, streams, operation, id),
-        .literal => failed(streams, operation, error.InvalidInput),
+    const reference = missing orelse return null;
+    const message = missingCredentialMessage(a, reference) catch return failed(streams, operation, error.OutOfMemory);
+    report(streams, operation.io, "{s}", .{message});
+    return switch (reference) {
+        .environment => .usage,
+        .auth => .provider,
+        .literal => .usage,
         .none => unreachable,
     };
 }
 
-fn missingEnvironment(streams: Streams, operation: foo.io.Context, name: []const u8) Exit {
-    report(streams, operation.io, "missing or invalid credential in environment variable {s}. Set {s}", .{ name, name });
-    return .usage;
+/// The one sentence for a model whose credential is missing, shared by every frontend.
+pub fn missingCredentialMessage(a: std.mem.Allocator, missing: foo.config.SecretRef) std.mem.Allocator.Error![]const u8 {
+    return switch (missing) {
+        .environment => |name| std.fmt.allocPrint(a, "missing or invalid credential in environment variable {s}. Set {s}", .{ name, name }),
+        .auth => |id| login: {
+            const argument = try shellArgument(a, id);
+            const variables = auth.fallbackVariables(id);
+            if (variables.len != 0)
+                break :login std.fmt.allocPrint(a, "no credential for {s}. Run foo auth login {s} or set {s}", .{ id, argument, variables[0] });
+            break :login std.fmt.allocPrint(a, "missing or invalid stored credential. Run foo auth login {s}", .{argument});
+        },
+        .literal => @errorName(error.InvalidInput),
+        .none => unreachable,
+    };
 }
 
-fn missingLogin(a: std.mem.Allocator, streams: Streams, operation: foo.io.Context, id: []const u8) Exit {
-    const argument = shellArgument(a, id) catch return failed(streams, operation, error.OutOfMemory);
-    const variables = auth.fallbackVariables(id);
-    if (variables.len != 0) {
-        report(streams, operation.io, "no credential for {s}. Run foo auth login {s} or set {s}", .{ id, argument, variables[0] });
-    } else {
-        report(streams, operation.io, "missing or invalid stored credential. Run foo auth login {s}", .{argument});
-    }
-    return .provider;
+/// "config <reason> from <source> at <path>: <message>", the same words for every frontend.
+pub fn describeDiagnostic(a: std.mem.Allocator, detail: config.Diagnostic) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "config {s} from {s} at {s}{s}{s}", .{
+        @tagName(detail.reason),                  @tagName(detail.source),  detail.path,
+        if (detail.message != null) ": " else "", detail.message orelse "",
+    });
 }
 
 fn shellArgument(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
