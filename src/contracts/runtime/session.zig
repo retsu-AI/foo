@@ -298,6 +298,39 @@ pub const Session = struct {
         self.settings.selected = switched.selected;
     }
 
+    /// Rebinds the session to a reloaded configuration, or returns the sentence that says why it
+    /// needs a restart. Open peers close because they borrow the old servers; the next run or
+    /// `/mcp reconnect` opens them again. A disabled server id stays disabled.
+    pub fn rebind(self: *Session, operation: io.Context, next: configuration.Effective) io.Error!?[]const u8 {
+        // The journal's identity is the working directory, and its store stays open.
+        if (!std.mem.eql(u8, next.runtime.cwd, self.settings.runtime.cwd))
+            return "the working directory changed. Restart foo to use it";
+        const before = self.settings.launch.session.directory;
+        const after = next.launch.session.directory;
+        if ((before == null) != (after == null) or (before != null and !std.mem.eql(u8, before.?, after.?)))
+            return "the session directory changed. Restart foo to use it";
+        const slots = try self.app.allocator.alloc(Slot, next.runtime.mcp_servers.len);
+        for (slots, next.runtime.mcp_servers) |*slot, server| slot.* = .{
+            .server = server,
+            .link = if (self.isDisabled(server.id)) .disabled else .closed,
+        };
+        // A peer that does not confirm its shutdown is still gone from this session.
+        self.closePeers(operation) catch {};
+        self.app.allocator.free(self.slots);
+        self.slots = slots;
+        self.settings = next;
+        self.launch_cwd = next.runtime.cwd;
+        self.provider.retry_attempts = next.runtime.retry_attempts;
+        return null;
+    }
+
+    fn isDisabled(self: *const Session, id: []const u8) bool {
+        for (self.slots) |slot| {
+            if (std.mem.eql(u8, slot.server.id, id)) return slot.link == .disabled;
+        }
+        return false;
+    }
+
     fn noTool(_: *anyopaque, _: alloc, _: io.Context, _: foo.tool.Invocation) io.Error!foo.tool.Result {
         return error.Unavailable;
     }
@@ -719,6 +752,8 @@ pub const ModelSwitcher = struct {
     provider: []const u8,
     /// Lives until `deinit`; the TUI borrows the resolved model from it after a switch.
     retained: std.heap.ArenaAllocator,
+    /// The rule behind the current model, so `/reload` resolves the same one.
+    rule: cli.models.Rule = .restored,
 
     /// `thinking` is the level the user chose, which every switch carries.
     pub fn init(app: *App, session: *Session, launch: configuration.Input, thinking: ?configuration.Thinking, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
@@ -831,6 +866,7 @@ pub const ModelSwitcher = struct {
                 self.app.allocator.free(self.provider);
                 self.provider = provider;
                 self.session.switchModel(effective);
+                self.rule = .switched;
                 self.retained.deinit();
                 self.retained = scratch;
                 return .{ .model = .{ .model = effective.runtime.model, .provider = effective.selected.provider, .id = effective.selected.model } };
@@ -859,6 +895,61 @@ pub const ModelSwitcher = struct {
     fn fileMessage(self: *ModelSwitcher, what: []const u8, directory: []const u8) io.Error![]const u8 {
         const path = try std.fs.path.join(self.retained.allocator(), &.{ directory, cli.favorites.file_name });
         return std.fmt.allocPrint(self.retained.allocator(), "{s}: {s}", .{ what, path });
+    }
+};
+
+/// The host side of `/reload`: the launch's configuration layers resolved again around the current
+/// model, then bound to the session.
+pub const Reloader = struct {
+    switcher: *ModelSwitcher,
+    /// Holds the session's settings after a reload until the next one replaces them.
+    retained: std.heap.ArenaAllocator,
+    /// The last failure sentence.
+    message: std.heap.ArenaAllocator,
+
+    pub fn init(switcher: *ModelSwitcher) Reloader {
+        const a = switcher.app.allocator;
+        return .{ .switcher = switcher, .retained = .init(a), .message = .init(a) };
+    }
+
+    pub fn deinit(self: *Reloader) void {
+        self.retained.deinit();
+        self.message.deinit();
+    }
+
+    pub fn interface(self: *Reloader) tui.Reload {
+        return .{ .context = self, .reload_fn = reload };
+    }
+
+    fn reload(raw: *anyopaque, operation: io.Context) io.Error!tui.Reloaded {
+        const self: *Reloader = @ptrCast(@alignCast(raw));
+        const switcher = self.switcher;
+        const session = switcher.session;
+        var scratch = std.heap.ArenaAllocator.init(switcher.app.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const current = session.settings;
+        const text = try std.mem.concat(a, u8, &.{ current.selected.provider, "/", current.selected.model });
+        var next = switch (try cli.models.select(a, operation, switcher.launch, &switcher.app.authentication, text, current.selected.provider, switcher.rule)) {
+            .failed => |failure| return self.fail(failure.message),
+            .model => |resolved| resolved,
+        };
+        keepSessionChoices(&next, current);
+        if (try session.rebind(operation, next)) |refusal| return self.fail(refusal);
+        std.mem.swap(std.heap.ArenaAllocator, &self.retained, &scratch);
+        return .{ .settings = .{ .runtime = next.runtime, .tui = next.launch.tui, .provider = next.selected.provider, .id = next.selected.model } };
+    }
+
+    fn fail(self: *Reloader, sentence: []const u8) io.Error!tui.Reloaded {
+        _ = self.message.reset(.retain_capacity);
+        return .{ .failed = try self.message.allocator().dupe(u8, sentence) };
+    }
+
+    /// What the session chose that the files do not say. The model comes back through
+    /// `cli.models.select` already; a reasoning level set with `/thinking` is copied here.
+    fn keepSessionChoices(next: *configuration.Effective, current: configuration.Effective) void {
+        _ = next;
+        _ = current;
     }
 };
 

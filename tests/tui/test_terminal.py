@@ -439,7 +439,8 @@ class NativeScenarios(unittest.TestCase):
         screen = peer.expect_visible("Tab completes")
         joined = "\n".join(screen)
         for usage in ("> /model [PROVIDER/MODEL]", "  /quit", "  /hotkeys", "  /config", "  /logout [PROVIDER]",
-                      "  /login [PROVIDER]", "  /copy", "  /thinking [LEVEL]", "  /mcp [reconnect|enable|disable SERVER]"):
+                      "  /login [PROVIDER]", "  /copy", "  /thinking [LEVEL]", "  /reload",
+                      "  /mcp [reconnect|enable|disable SERVER]"):
             self.assertIn(usage, joined, screen)
         start = peer.mark()
         peer.send(b"\x1b[B")
@@ -869,6 +870,39 @@ class NativeScenarios(unittest.TestCase):
         peer = self.tui("--no-mcp")
         start = self.submit(peer, "/mcp")
         peer.expect("MCP is unavailable", start=start)
+        self.quit(peer)
+
+    def test_tui_reload_rebinds_keys_colors_and_the_model(self):
+        peer = self.tui()
+        start = self.submit(peer, "which")
+        peer.expect("model: fixture at https://fixture.invalid", start=start)
+        start = self.submit(peer, "/reload")
+        peer.expect("\x1b[36mconfiguration reloaded\x1b[0m", start=start)
+        start = self.submit(peer, "which")
+        peer.expect("model: fixture at https://reloaded.invalid", start=start)
+        peer.expect("\x1b[36mCompleted  fixture/fixture", start=start)
+        start = self.submit(peer, "history")
+        peer.expect("history: 2 previous prompts", start=start)
+        self.quit(peer, b"\x11")
+
+    def test_tui_reload_failure_busy_and_unavailable(self):
+        peer = self.tui("--reload-fails", columns=100)
+        start = self.submit(peer, "/reload")
+        peer.expect("config invalid_json from file at /fixture/.foo/config.json", start=start)
+        start = self.submit(peer, "which")
+        peer.expect("model: fixture at https://fixture.invalid", start=start)
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/reload")
+        peer.expect("> /reload", start=start)
+        peer.expect_visible("busy  fixture/fixture")
+        peer.send(b"\x7f" * len("/reload"))
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
+        self.quit(peer)
+        peer = self.tui("--no-reload")
+        start = self.submit(peer, "/reload")
+        peer.expect("reload is unavailable", start=start)
         self.quit(peer)
 
 

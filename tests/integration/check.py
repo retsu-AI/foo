@@ -144,6 +144,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/chat/completions":
             self.server.provider_authorizations.append(self.headers.get("Authorization"))
             self.server.provider_accounts.append(self.headers.get("chatgpt-account-id"))
+            self.server.provider_headers.append(dict(self.headers))
             self.respond(200, chat_reply(request), "text/event-stream")
         elif self.path in ("/mcp", "/modern") and "id" in request:
             modern = self.path == "/modern"
@@ -169,6 +170,7 @@ class Production(unittest.TestCase):
         self.server.requests = []
         self.server.provider_authorizations = []
         self.server.provider_accounts = []
+        self.server.provider_headers = []
         worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
 
@@ -851,6 +853,57 @@ class Production(unittest.TestCase):
         peer.send(b"\x04")
         self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
         self.assertEqual([path for path, _ in self.server.requests if path == "/modern"], [])
+
+    def test_tui_reload_reads_the_files_again_and_keeps_the_switched_model(self):
+        marker = self.directory / "stdio-started"
+        server, _ = self.stdio_config(marker)
+        models = {"models": {"fixture": {}, "second": {}}}
+        self.config(mcp_servers=[server], enabled_tools=["mcp_pipe_lookup"], permissions="allow", provider=models)
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/model local/second\r")
+        peer.expect("model: local/second", start=start)
+        start = peer.mark()
+        peer.send("call mcp_pipe_lookup\r")
+        peer.expect("Completed  local/second", start=start)
+        peer.send("/mcp\r")
+        peer.expect_visible("pipe  stdio  connected")
+
+        self.config(mcp_servers=[server], enabled_tools=[], permissions="allow",
+                    provider={**models, "headers": [{"name": "X-Reloaded", "value": "yes"}]},
+                    tui={"keys": {"quit": "ctrl+q"}})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        peer.send("/mcp\r")
+        peer.expect_visible("pipe  stdio  not connected")
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        peer.expect_visible("Completed  local/second")
+        request = self.provider_requests()[-1]
+        self.assertEqual((request["model"], request.get("tools", [])), ("second", []))
+        self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
+
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(session={"directory": str(journal)}, provider=models)
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("the session directory changed. Restart foo to use it", start=start)
+        self.profile.write_text("{", encoding="utf-8")
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("config invalid_json from file", start=start)
+        start = peer.mark()
+        peer.send("again\r")
+        peer.expect("Reply to again", start=start)
+        self.assertEqual(self.provider_requests()[-1]["model"], "second")
+        self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
+        peer.send(b"\x11")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
 
     def test_tui_journals_the_launch_model_so_resume_keeps_the_provider(self):
         journal = self.directory / "journal"

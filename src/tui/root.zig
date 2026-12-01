@@ -101,6 +101,19 @@ pub const Mcp = struct {
     control_fn: *const fn (*anyopaque, foo.io.Context, []const u8, McpAction) foo.io.Error!?McpState,
 };
 
+/// The outcome of `/reload`. `failed` is the status row sentence.
+pub const Reloaded = union(enum) {
+    settings: struct { runtime: foo.config.Resolved, tui: config.Tui, provider: []const u8, id: []const u8 },
+    failed: []const u8,
+};
+
+/// The host side of `/reload`. Returned slices stay valid until the next call on the same context.
+pub const Reload = struct {
+    context: *anyopaque,
+    /// Resolves the configuration again, keeping the current model, and rebinds the session.
+    reload_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error!Reloaded,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -117,12 +130,13 @@ pub const Options = struct {
     login: ?LoginHost = null,
     thinking: ?Thinking = null,
     mcp: ?Mcp = null,
+    reload: ?Reload = null,
 };
 
 const selected_capacity = 256;
 const secret_capacity = 16 * 1024;
 
-const Command = enum { model, quit, hotkeys, config, logout, login, copy, thinking, mcp };
+const Command = enum { model, quit, hotkeys, config, logout, login, copy, thinking, mcp, reload };
 
 const Spec = struct {
     command: Command,
@@ -152,6 +166,7 @@ const commands = [_]Spec{
     .{ .command = .login, .names = &.{"/login"}, .usage = "/login [PROVIDER]", .summary = "log in to a provider, or list providers", .busy = .refuse, .argument = .one_token },
     .{ .command = .copy, .names = &.{"/copy"}, .usage = "/copy", .summary = "copy the last answer to the clipboard", .busy = .allow, .argument = .none },
     .{ .command = .thinking, .names = &.{"/thinking"}, .usage = "/thinking [LEVEL]", .summary = "show or set the reasoning level", .busy = .refuse, .argument = .one_token },
+    .{ .command = .reload, .names = &.{"/reload"}, .usage = "/reload", .summary = "read the configuration files again", .busy = .refuse, .argument = .none },
     .{ .command = .mcp, .names = &.{"/mcp"}, .usage = "/mcp [reconnect|enable|disable SERVER]", .summary = "list MCP servers, or control one", .busy = .refuse, .argument = .two_tokens },
 };
 
@@ -426,6 +441,7 @@ const Ui = struct {
                 .login => return self.runLoginCommand(parsed.rest),
                 .thinking => return self.runThinkingCommand(parsed.rest),
                 .mcp => return self.runMcpCommand(parsed.rest),
+                .reload => try self.reload(),
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
@@ -739,6 +755,24 @@ const Ui = struct {
         };
         const label = std.fmt.bufPrint(&self.reason, "{s}: {s}", .{ server, mcpStateText(result) }) catch &self.reason;
         self.notice = .{ .text = label, .failed = result == .failed };
+    }
+
+    fn reload(self: *Ui) foo.io.Error!void {
+        const host = self.options.reload orelse return self.warn("reload is unavailable");
+        switch (try host.reload_fn(host.context, self.operation)) {
+            .failed => |message| self.warn(message),
+            .settings => |next| {
+                // The host may have freed the previous settings, so nothing reads them from here.
+                self.options.input.settings = next.runtime;
+                self.options.settings = next.tui;
+                self.history.budget.limit = @max(next.runtime.limits.transcript_bytes, self.history.budget.used);
+                var qualified: [selected_capacity]u8 = undefined;
+                self.setSelected(std.fmt.bufPrint(&qualified, "{s}/{s}", .{ next.provider, next.id }) catch &qualified);
+                // Keeps every block when the model is the same one.
+                try self.history.convert(self.allocator, next.runtime.model);
+                self.notice = .{ .text = "configuration reloaded", .failed = false };
+            },
+        }
     }
 
     /// `/model` with no argument opens the picker; with one it switches directly.
@@ -1132,7 +1166,8 @@ fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
 }
 
 test "a typed command prefix completes to every entry with a name it starts" {
-    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy", "/thinking", "/mcp" });
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy", "/thinking", "/reload", "/mcp" });
+    try expectCompletions("/r", &.{"/reload"});
     try expectCompletions("/mc", &.{"/mcp"});
     try expectCompletions("/m", &.{ "/model", "/mcp" });
     try expectCompletions("/e", &.{"/exit"});
@@ -1154,6 +1189,7 @@ test "the registry decides which arguments a command takes" {
     try std.testing.expect(spec(.quit).accepts(""));
     try std.testing.expect(!spec(.quit).accepts("now"));
     try std.testing.expect(!spec(.config).accepts("x"));
+    try std.testing.expect(!spec(.reload).accepts("now"));
     try std.testing.expect(spec(.logout).accepts(""));
     try std.testing.expect(!spec(.logout).accepts("a b"));
     try std.testing.expect(spec(.mcp).accepts(""));
@@ -1302,7 +1338,7 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
                 } else null;
                 var mask: [Ui.masked_bullets * Ui.bullet.len]u8 = undefined;
                 const shown = ui.shownEditor(&mask);
-                try ui.frame.render(&output, size, &ui.log, ui.preview.items, shown.bytes, shown.cursor, status, picker, completion, if (no_color) null else options.settings.colors);
+                try ui.frame.render(&output, size, &ui.log, ui.preview.items, shown.bytes, shown.cursor, status, picker, completion, if (no_color) null else ui.options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);
                 ui.dirty = false;
                 next_frame = now +| frame_interval_ms;

@@ -19,6 +19,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var thinking: Thinking = .{ .models = &models };
     var servers: Servers = .{};
+    var reloads: Reloads = .{};
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
         .login = login.interface(),
         .thinking = thinking.interface(),
         .mcp = servers.interface(),
+        .reload = reloads.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -73,6 +75,10 @@ pub fn main(init: std.process.Init) !void {
             models.none_ready = true;
         } else if (std.mem.eql(u8, argument, "--no-config")) {
             options.config = null;
+        } else if (std.mem.eql(u8, argument, "--no-reload")) {
+            options.reload = null;
+        } else if (std.mem.eql(u8, argument, "--reload-fails")) {
+            reloads.fails = true;
         } else if (std.mem.eql(u8, argument, "--no-mcp")) {
             options.mcp = null;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
@@ -509,5 +515,29 @@ const Servers = struct {
             .reconnect => if (row.state == .disabled) .disabled else if (std.mem.eql(u8, id, "broken")) .failed else .connected,
         };
         return row.state;
+    }
+};
+
+/// A scripted `tui.Reload`: the files now say status cyan, quit Ctrl+Q, and another endpoint.
+const Reloads = struct {
+    fails: bool = false,
+
+    fn interface(self: *Reloads) tui.Reload {
+        return .{ .context = self, .reload_fn = reload };
+    }
+
+    fn reload(raw: *anyopaque, operation: foo.io.Context) foo.io.Error!tui.Reloaded {
+        const self: *Reloads = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.fails) return .{ .failed = "config invalid_json from file at /fixture/.foo/config.json" };
+        return .{ .settings = .{
+            .runtime = .{
+                .model = .{ .family = .openai_responses, .endpoint = "https://reloaded.invalid", .id = "fixture" },
+                .cwd = ".",
+            },
+            .tui = .{ .keys = .{ .quit = .@"ctrl+q" }, .colors = .{ .status = .cyan } },
+            .provider = "fixture",
+            .id = "fixture",
+        } };
     }
 };
