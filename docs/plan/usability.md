@@ -585,8 +585,8 @@ ReleaseSafe, `foo config check --model openai-codex/x`, 300 interleaved runs, tr
 
 - [x] Metric. TUI keystroke-to-render latency from the `tests/tui` native fixtures, at trunk and head.
 - [x] Probe. The existing TUI latency fixture, 20 samples per run, 3 interleaved rounds per tree.
-- [x] Baseline. Record the trunk p50 and p95 first. See the U08 report (`/tmp/opencode/u08/perf/`).
-- [x] Rule. Head p95 is within 5 percent of trunk p95.
+- [x] Baseline. Record the trunk p50 and p95 first. Trunk 3748073, ReleaseSafe, 3 rounds × 20 samples interleaved with head: p50 24.189 ms, p95 24.218 ms.
+- [x] Rule. Head p95 is within 5 percent of trunk p95. Head p50 24.194 ms, p95 24.237 ms, ratio 1.0008 (+0.08 %).
 
 **Review gate.** None. U08 is not review-gated.
 
