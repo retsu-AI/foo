@@ -17,7 +17,7 @@ pub fn resolve(
 pub fn effectiveJson(allocator: std.mem.Allocator, settings: Effective) Error![]const u8;
 ```
 
-`Input.cwd` is an absolute invocation directory. `Input.preset` is `none` by default or explicitly `coding`. `Input.layers` contains `Layer` records with a `foo.config.Source`, optional `location`, and data supplied as `.json`, `.file`, or `.optional_file`. `Input.readiness` is an optional callback that says whether a credential is available; the resolver calls it only when nothing selects a model. `Input.model_optional` lets `foo models` resolve the providers when no model can be selected.
+`Input.cwd` is an absolute invocation directory. `Input.preset` is `none` by default or explicitly `coding`. `Input.layers` contains `Layer` records with a `foo.config.Source`, optional `location`, and data supplied as `.json`, `.file`, or `.optional_file`. `Input.readiness` is an optional callback that says whether a credential is available; the resolver calls it only when nothing selects a model. `Input.model_optional` lets `foo models` and a `--resume` launch resolve the providers when no model can be selected: the listing needs none, and a resume takes its selection from the journal's model record.
 
 Only `file`, `environment`, and `command_line` are accepted layer sources. The `.file` and `.optional_file` data variants require the `file` source. An `.optional_file` layer is skipped when the file is missing. An environment layer is a JSON patch supplied by the caller after its own declared environment handling. Only caller-supplied environment patches take part in precedence.
 

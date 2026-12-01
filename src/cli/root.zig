@@ -159,7 +159,6 @@ pub fn execute(
     var readiness: ReadinessCheck = .{ .a = a, .operation = operation, .resolver = &resolver };
     var input = command.config;
     input.readiness = readiness.interface();
-    input.model_optional = command.action == .models;
     var diagnostic: ?config.Diagnostic = null;
     const effective = config.resolve(a, operation, input, &diagnostic) catch |err| {
         if (readiness.failure) |failure| return authFailure(a, operation, streams, resolver.store, failure);
@@ -201,7 +200,9 @@ pub fn execute(
         report(streams, operation.io, "--resume requires a configured session directory", .{});
         return .usage;
     }
-    {
+    // A fresh run that cannot start must not create a journal; a resume checks the restored model
+    // in `models.prepare` instead.
+    if (command.session == .fresh) {
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
         if (checkCredentials(scratch.allocator(), operation, streams, effective.runtime.model, &resolver)) |exit| return exit;
@@ -238,6 +239,13 @@ pub fn execute(
         .runner = runtime.runner,
         .restore_history = command.session == .@"resume",
     };
+    switch (models.prepare(a, operation, input, &resolver, effective, binding.services.store, command.session) catch |err| return failed(streams, operation, err)) {
+        .failed => |failure| {
+            report(streams, operation.io, "{s}", .{failure.message});
+            return failure.exit;
+        },
+        .ready => |prepared| invocation.settings = prepared.settings.runtime,
+    }
     if (command.action == .rpc) {
         rpc.serve(allocator, operation, streams.input, streams.output, effective.runtime.limits, .{
             .context = &invocation,
@@ -277,7 +285,7 @@ const Invocation = struct {
                 };
                 if (recovered.uncertain_call_ids.len != 0)
                     return .{ .reason = .interrupted, .uncertain_effects = true };
-                history = recovered.messages;
+                history = try foo.provider.convert(a, recovered.messages, self.settings.model);
             }
             self.restore_history = true;
         }
@@ -482,27 +490,30 @@ fn shellArgument(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error
 }
 
 pub fn authFailure(a: std.mem.Allocator, operation: foo.io.Context, streams: Streams, store: ?auth.Store, err: auth.Error) Exit {
+    const failure = authFailureMessage(a, store, err) catch |e| return failed(streams, operation, e);
+    report(streams, operation.io, "{s}", .{failure.message});
+    return failure.exit;
+}
+
+/// The sentence and exit for an authentication store that cannot be used, shared by every
+/// frontend and the TUI status row.
+pub fn authFailureMessage(a: std.mem.Allocator, store: ?auth.Store, err: auth.Error) foo.io.Error!models.Failure {
     switch (err) {
         error.InsecurePermissions => {
             const directory = store.?.directory;
             if (builtin.os.tag == .windows) {
-                report(streams, operation.io, "unsafe authentication permissions in {s}. Restrict access to your Windows account", .{directory});
-            } else {
-                const path = std.fs.path.join(a, &.{ directory, "auth.json" }) catch return failed(streams, operation, error.OutOfMemory);
-                const argument = shellArgument(a, path) catch return failed(streams, operation, error.OutOfMemory);
-                report(streams, operation.io, "unsafe authentication permissions. Run chmod 600 {s}", .{argument});
+                return .{ .message = try std.fmt.allocPrint(a, "unsafe authentication permissions in {s}. Restrict access to your Windows account", .{directory}), .exit = .storage };
             }
-            return .storage;
+            const path = try std.fs.path.join(a, &.{ directory, "auth.json" });
+            const argument = try shellArgument(a, path);
+            return .{ .message = try std.fmt.allocPrint(a, "unsafe authentication permissions. Run chmod 600 {s}", .{argument}), .exit = .storage };
         },
-        error.InvalidStore, error.UnsafeStore => {
-            report(streams, operation.io, "cannot use authentication store in {s}: {s}", .{ store.?.directory, @errorName(err) });
-            return .storage;
+        error.InvalidStore, error.UnsafeStore => return .{
+            .message = try std.fmt.allocPrint(a, "cannot use authentication store in {s}: {s}", .{ store.?.directory, @errorName(err) }),
+            .exit = .storage,
         },
-        error.Authentication => {
-            report(streams, operation.io, "authentication failed", .{});
-            return .provider;
-        },
-        else => |e| return failed(streams, operation, e),
+        error.Authentication => return .{ .message = "authentication failed", .exit = .provider },
+        else => |e| return e,
     }
 }
 

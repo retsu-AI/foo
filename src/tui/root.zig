@@ -16,6 +16,25 @@ pub const Streams = struct {
     output: std.Io.File,
 };
 
+pub const Choice = view.Choice;
+
+/// The outcome of `/model`. `failed` is the status row sentence.
+pub const Switch = union(enum) {
+    model: struct { model: foo.config.Model, provider: []const u8, id: []const u8 },
+    failed: []const u8,
+};
+
+/// The host side of `/model`. Returned slices stay valid until the next call on the same context.
+pub const Models = struct {
+    context: *anyopaque,
+    /// Models the user can run now, favorites first.
+    list_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const Choice,
+    /// Resolves `provider/id` or `id` and makes it the model of the next run.
+    select_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!Switch,
+    /// Toggles a favorite and persists it. A sentence when that was not possible.
+    favorite_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -24,7 +43,14 @@ pub const Options = struct {
     environ: ?*const std.process.Environ.Map = null,
     plain: bool = false,
     no_color: bool = false,
+    /// `provider/id` behind `input.settings.model`, shown in the status row.
+    selected: []const u8 = "",
+    models: ?Models = null,
 };
+
+const model_command = "/model";
+const model_usage = "usage: /model [PROVIDER/MODEL]";
+const selected_capacity = 256;
 
 /// Borrows the supplied session, settings, history and services through teardown.
 /// Uses input.run as the first run ID. Initial messages are the committed history.
@@ -47,6 +73,8 @@ pub fn run(a: std.mem.Allocator, operation: foo.io.Context, options: Options) fo
 
 const History = struct {
     messages: std.ArrayList(foo.provider.Message) = .empty,
+    /// One arena per message of `messages` that this history holds. At launch `messages` borrows
+    /// the recovered history from the caller instead; the first conversion copies it.
     owned: std.ArrayList(runtime.Stored) = .empty,
     budget: foo.io.Budget,
 
@@ -60,6 +88,82 @@ const History = struct {
         try self.messages.ensureUnusedCapacity(a, 1);
         try self.owned.append(a, value);
         self.messages.appendAssumeCapacity(value.message);
+    }
+
+    /// Drops the replay blocks another model cannot take. Every kept message moves to a fresh
+    /// arena and the old ones are freed, so the budget charges exactly what stays allocated.
+    fn convert(self: *History, a: std.mem.Allocator, model: foo.config.Model) !void {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const kept = try foo.provider.convert(scratch.allocator(), self.messages.items, model);
+        var owned: std.ArrayList(runtime.Stored) = .empty;
+        errdefer {
+            for (owned.items) |*stored| stored.deinit();
+            owned.deinit(a);
+        }
+        try owned.ensureTotalCapacity(a, kept.len);
+        var messages: std.ArrayList(foo.provider.Message) = .empty;
+        errdefer messages.deinit(a);
+        try messages.ensureTotalCapacity(a, kept.len);
+        var used: usize = 0;
+        for (kept) |message| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            errdefer arena.deinit();
+            const copied = try foo.provider.copyMessage(arena.allocator(), message);
+            owned.appendAssumeCapacity(.{ .arena = arena, .message = copied });
+            messages.appendAssumeCapacity(copied);
+            used +|= runtime.messageBytes(copied);
+        }
+        for (self.owned.items) |*stored| stored.deinit();
+        self.owned.deinit(a);
+        self.messages.deinit(a);
+        self.owned = owned;
+        self.messages = messages;
+        self.budget.used = used;
+    }
+};
+
+const Picker = struct {
+    all: []const Choice,
+    rows: std.ArrayList(Choice) = .empty,
+    filter: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    scroll: usize = 0,
+
+    fn deinit(self: *Picker, a: std.mem.Allocator) void {
+        self.rows.deinit(a);
+        self.filter.deinit(a);
+    }
+
+    fn refilter(self: *Picker, a: std.mem.Allocator) !void {
+        self.rows.clearRetainingCapacity();
+        for (self.all) |choice| {
+            if (matches(choice, self.filter.items)) try self.rows.append(a, choice);
+        }
+        self.cursor = @min(self.cursor, self.rows.items.len -| 1);
+    }
+
+    fn matches(choice: Choice, filter: []const u8) bool {
+        if (filter.len == 0) return true;
+        if (std.ascii.findIgnoreCase(choice.name, filter) != null) return true;
+        var qualified: [512]u8 = undefined;
+        const label = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return false;
+        return std.ascii.findIgnoreCase(label, filter) != null;
+    }
+
+    fn highlighted(self: *const Picker) ?Choice {
+        return if (self.cursor < self.rows.items.len) self.rows.items[self.cursor] else null;
+    }
+
+    /// Keeps the cursor on `provider/id` after the rows change, or at the top.
+    fn seek(self: *Picker, provider: []const u8, id: []const u8) void {
+        for (self.rows.items, 0..) |choice, index| {
+            if (std.mem.eql(u8, choice.provider, provider) and std.mem.eql(u8, choice.id, id)) {
+                self.cursor = index;
+                return;
+            }
+        }
+        self.cursor = 0;
     }
 };
 
@@ -79,8 +183,13 @@ const Ui = struct {
     next_run: ?u64,
     quit: bool = false,
     dirty: bool = true,
-    notice: ?[]const u8 = null,
+    notice: ?Notice = null,
     reason: [1024]u8 = undefined,
+    picker: ?Picker = null,
+    selected_bytes: [selected_capacity]u8 = undefined,
+    selected_len: usize = 0,
+
+    const Notice = struct { text: []const u8, failed: bool = true };
 
     fn closeRun(self: *Ui) void {
         const active = self.active orelse return;
@@ -88,18 +197,31 @@ const Ui = struct {
         self.active = null;
     }
 
+    fn warn(self: *Ui, message: []const u8) void {
+        self.notice = .{ .text = message };
+    }
+
     fn submit(self: *Ui) foo.io.Error!void {
-        if (self.active != null or self.editor.items.len == 0) return;
+        if (self.editor.items.len == 0) return;
+        if (modelCommand(self.editor.items)) |command| switch (command) {
+            .open => return self.runModelCommand(""),
+            .select => |argument| return self.runModelCommand(argument),
+            .usage => {
+                self.warn(model_usage);
+                return;
+            },
+        };
+        if (self.active != null) return;
         if (self.history_incomplete) {
-            self.notice = "Conversation interrupted";
+            self.warn("Conversation interrupted");
             return;
         }
         if (runtime.promptBytes(self.editor.items.len) > self.history.budget.limit - self.history.budget.used) {
-            self.notice = "Conversation limit reached";
+            self.warn("Conversation limit reached");
             return;
         }
         const run_id = self.next_run orelse {
-            self.notice = "Run ID limit reached";
+            self.warn("Run ID limit reached");
             return;
         };
         var invocation = self.options.input;
@@ -115,6 +237,7 @@ const Ui = struct {
     pub fn input(self: *Ui, action: keys.Action) foo.io.Error!void {
         self.notice = null;
         self.dirty = true;
+        if (self.picker != null) return self.pick(action);
         switch (action) {
             .key => |key| {
                 const bindings = self.options.settings.keys;
@@ -131,10 +254,142 @@ const Ui = struct {
         }
     }
 
+    /// `/model` with no argument opens the picker; with one it switches directly.
+    fn runModelCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        if (self.active != null) {
+            self.warn("busy");
+            return;
+        }
+        const models = self.options.models orelse {
+            self.warn("model switching is unavailable");
+            return;
+        };
+        var selection: [selected_capacity]u8 = undefined;
+        if (argument.len > selection.len) {
+            self.warn("model name is too long");
+            return;
+        }
+        @memcpy(selection[0..argument.len], argument);
+        self.editor.clearRetainingCapacity();
+        self.cursor = 0;
+        if (argument.len != 0) {
+            _ = try self.switchModel(models, selection[0..argument.len]);
+            return;
+        }
+        const all = try models.list_fn(models.context, self.operation);
+        var picker: Picker = .{ .all = all };
+        errdefer picker.deinit(self.allocator);
+        try picker.refilter(self.allocator);
+        picker.seek(self.selectedProvider(), self.selectedId());
+        self.picker = picker;
+    }
+
+    fn switchModel(self: *Ui, models: Models, selection: []const u8) foo.io.Error!bool {
+        switch (try models.select_fn(models.context, self.operation, selection)) {
+            .failed => |message| {
+                self.warn(message);
+                return false;
+            },
+            .model => |switched| {
+                self.options.input.settings.model = switched.model;
+                var qualified: [selected_capacity]u8 = undefined;
+                self.setSelected(std.fmt.bufPrint(&qualified, "{s}/{s}", .{ switched.provider, switched.id }) catch &qualified);
+                try self.history.convert(self.allocator, switched.model);
+                const label = std.fmt.bufPrint(&self.reason, "model: {s}", .{self.selected()}) catch &self.reason;
+                self.notice = .{ .text = label, .failed = false };
+                return true;
+            },
+        }
+    }
+
+    fn setSelected(self: *Ui, qualified: []const u8) void {
+        self.selected_len = @min(qualified.len, selected_capacity);
+        @memcpy(self.selected_bytes[0..self.selected_len], qualified[0..self.selected_len]);
+    }
+
+    fn selected(self: *const Ui) []const u8 {
+        return self.selected_bytes[0..self.selected_len];
+    }
+
+    fn selectedProvider(self: *const Ui) []const u8 {
+        const qualified = self.selected();
+        return qualified[0 .. std.mem.indexOfScalar(u8, qualified, '/') orelse qualified.len];
+    }
+
+    fn selectedId(self: *const Ui) []const u8 {
+        const qualified = self.selected();
+        const slash = std.mem.indexOfScalar(u8, qualified, '/') orelse return "";
+        return qualified[slash + 1 ..];
+    }
+
+    fn closePicker(self: *Ui) void {
+        if (self.picker) |*picker| picker.deinit(self.allocator);
+        self.picker = null;
+    }
+
+    fn pick(self: *Ui, action: keys.Action) foo.io.Error!void {
+        const picker = &self.picker.?;
+        const bindings = self.options.settings.keys;
+        switch (action) {
+            .key => |key| {
+                if (key == bindings.quit) {
+                    self.quit = true;
+                } else if (key == bindings.submit) {
+                    const choice = picker.highlighted() orelse return;
+                    var qualified: [512]u8 = undefined;
+                    const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return;
+                    self.closePicker();
+                    _ = try self.switchModel(self.options.models.?, selection);
+                } else if (key == .escape or key == bindings.cancel) {
+                    self.closePicker();
+                }
+            },
+            .literal => |bytes| {
+                if (std.mem.indexOfScalar(u8, bytes, '\n') != null) return;
+                if (picker.filter.items.len + bytes.len > 256) return;
+                try picker.filter.appendSlice(self.allocator, bytes);
+                try picker.refilter(self.allocator);
+                picker.cursor = 0;
+            },
+            .edit => |command| switch (command) {
+                .backspace => {
+                    const previous = text.previous(picker.filter.items, picker.filter.items.len);
+                    picker.filter.shrinkRetainingCapacity(previous);
+                    try picker.refilter(self.allocator);
+                    picker.cursor = 0;
+                },
+                .up => picker.cursor -|= 1,
+                .down => picker.cursor = @min(picker.cursor + 1, picker.rows.items.len -| 1),
+                .page_up => picker.cursor -|= @max(1, self.frame.size.rows -| 3),
+                .page_down => picker.cursor = @min(picker.cursor +| @max(1, self.frame.size.rows -| 3), picker.rows.items.len -| 1),
+                .home => picker.cursor = 0,
+                .end => picker.cursor = picker.rows.items.len -| 1,
+                .left, .right, .delete => {},
+            },
+            .favorite => {
+                const choice = picker.highlighted() orelse return;
+                const models = self.options.models.?;
+                if (try models.favorite_fn(models.context, self.operation, choice.provider, choice.id)) |message| {
+                    self.warn(message);
+                    return;
+                }
+                var provider: [256]u8 = undefined;
+                var id: [256]u8 = undefined;
+                const provider_copy = provider[0..@min(provider.len, choice.provider.len)];
+                const id_copy = id[0..@min(id.len, choice.id.len)];
+                @memcpy(provider_copy, choice.provider[0..provider_copy.len]);
+                @memcpy(id_copy, choice.id[0..id_copy.len]);
+                picker.all = try models.list_fn(models.context, self.operation);
+                try picker.refilter(self.allocator);
+                picker.seek(provider_copy, id_copy);
+            },
+        }
+    }
+
     fn insert(self: *Ui, bytes: []const u8) foo.io.Error!void {
         const limit = @min(prompt_capacity, self.history.budget.limit -| runtime.promptBytes(0));
         if (bytes.len > limit - self.editor.items.len) {
-            self.notice = "Input limit reached";
+            self.warn("Input limit reached");
             return;
         }
         try self.editor.insertSlice(self.allocator, self.cursor, bytes);
@@ -226,8 +481,19 @@ const Ui = struct {
         try self.preview.appendSlice(self.allocator, bytes);
     }
 
-    fn status(self: *Ui) struct { label: []const u8, failed: bool = false } {
-        if (self.notice) |notice| return .{ .label = notice, .failed = true };
+    const Status = struct { label: []const u8, failed: bool = false };
+
+    /// The state label with the current `provider/id` as its suffix, unless the label already
+    /// names it. A notice may wrap onto more rows; the ordinary states keep one.
+    fn status(self: *Ui) view.StatusView {
+        const current = self.state();
+        const suffix = if (self.notice != null and !self.notice.?.failed) "" else self.selected();
+        return .{ .text = current.label, .suffix = suffix, .failed = current.failed, .wrap = self.notice != null or self.picker != null };
+    }
+
+    fn state(self: *Ui) Status {
+        if (self.notice) |notice| return .{ .label = notice.text, .failed = notice.failed };
+        if (self.picker != null) return .{ .label = "Pick a model: type to filter, Enter selects, Ctrl+F favorites, Esc closes" };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
         const outcome = self.last orelse return .{ .label = "Ready" };
         if (outcome.uncertain_effects) return .{ .label = "Interrupted (uncertain tool effects)", .failed = true };
@@ -247,6 +513,32 @@ const Ui = struct {
         };
     }
 };
+
+const ModelCommand = union(enum) { open, select: []const u8, usage };
+
+/// A `/model` line: bare opens the picker, one token switches, more is a usage notice. Anything
+/// else is a prompt.
+fn modelCommand(line: []const u8) ?ModelCommand {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (!std.mem.startsWith(u8, trimmed, model_command)) return null;
+    const rest = trimmed[model_command.len..];
+    if (rest.len != 0 and rest[0] != ' ' and rest[0] != '\t') return null;
+    var tokens = std.mem.tokenizeAny(u8, rest, " \t\r\n");
+    const first = tokens.next() orelse return .open;
+    if (tokens.next() != null) return .usage;
+    return .{ .select = first };
+}
+
+test "a /model line is bare, one token, or a usage error" {
+    try std.testing.expectEqual(ModelCommand.open, modelCommand("/model").?);
+    try std.testing.expectEqual(ModelCommand.open, modelCommand("  /model   \n").?);
+    try std.testing.expectEqualStrings("pb/m2", modelCommand("/model pb/m2 ").?.select);
+    try std.testing.expectEqualStrings("m2", modelCommand("/model\tm2").?.select);
+    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model a b").?);
+    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model is a command").?);
+    try std.testing.expectEqual(null, modelCommand("/modelx"));
+    try std.testing.expectEqual(null, modelCommand("say /model"));
+}
 
 fn lineStart(bytes: []const u8, cursor: usize) usize {
     return if (std.mem.lastIndexOfScalar(u8, bytes[0..cursor], '\n')) |newline| newline + 1 else 0;
@@ -287,6 +579,8 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
     defer ui.editor.deinit(a);
     defer ui.preview.deinit(a);
     defer ui.closeRun();
+    defer ui.closePicker();
+    ui.setSelected(options.selected);
     for (options.input.messages) |message| {
         try ui.history.budget.take(runtime.messageBytes(message));
         try ui.log.message(message);
@@ -330,7 +624,15 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
             .idle => if (ui.dirty and now >= next_frame) {
                 const status = ui.status();
                 output.clearRetainingCapacity();
-                try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status.label, status.failed, if (no_color) null else options.settings.colors);
+                const picker: ?view.PickerView = if (ui.picker) |*picker| .{
+                    .rows = picker.rows.items,
+                    .filter = picker.filter.items,
+                    .cursor = picker.cursor,
+                    .scroll = &picker.scroll,
+                    .current = ui.selected(),
+                    .empty = "No model is ready. Run foo models --all to see what each provider needs",
+                } else null;
+                try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, if (no_color) null else options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);
                 ui.dirty = false;
                 next_frame = now +| frame_interval_ms;
@@ -424,6 +726,39 @@ fn write(output: std.Io.File, operation: foo.io.Context, bytes: []const u8) foo.
         error.Canceled => return error.Cancelled,
         else => return error.IoFailure,
     };
+}
+
+test "a conversion frees the replay payloads it drops and charges what stays" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counting.allocator();
+    const model: foo.config.Model = .{ .family = .openai_chat, .endpoint = "https://a.invalid/v1", .id = "a" };
+    const other: foo.config.Model = .{ .family = .openai_chat, .endpoint = "https://b.invalid/v1", .id = "b" };
+    var history: History = .{ .budget = .{ .limit = 1 << 20 } };
+    defer history.deinit(a);
+    const payload: [4096]u8 = @splat('r');
+    for (0..3) |_| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const message = try foo.provider.copyMessage(arena.allocator(), .{ .role = .assistant, .blocks = &.{
+            .{ .text = "visible" },
+            .{ .replay = .{ .family = model.family, .endpoint = model.endpoint, .model = model.id, .bytes = &payload } },
+        } });
+        try history.budget.take(runtime.messageBytes(message));
+        try history.commit(a, .{ .arena = arena, .message = message });
+    }
+    const before_live = counting.allocated_bytes - counting.freed_bytes;
+    const before_used = history.budget.used;
+
+    try history.convert(a, other);
+    try std.testing.expectEqual(@as(usize, 3), history.messages.items.len);
+    for (history.messages.items) |message| try std.testing.expectEqual(@as(usize, 1), message.blocks.len);
+    var used: usize = 0;
+    for (history.messages.items) |message| used += runtime.messageBytes(message);
+    try std.testing.expectEqual(used, history.budget.used);
+    try std.testing.expect(history.budget.used + 3 * payload.len <= before_used);
+    // The dropped payloads are gone from memory, not only from the budget.
+    const after_live = counting.allocated_bytes - counting.freed_bytes;
+    try std.testing.expect(after_live + 3 * payload.len <= before_live);
 }
 
 test {
