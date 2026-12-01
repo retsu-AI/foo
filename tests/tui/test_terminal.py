@@ -403,6 +403,74 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("model switching is unavailable", start=start)
         self.quit(peer)
 
+    def test_tui_tab_completes_a_command_with_its_argument_space(self):
+        peer = self.tui()
+        start = peer.mark()
+        peer.send("/m")
+        peer.expect("> /model [PROVIDER/MODEL]  switch models, or pick one", start=start)
+        peer.expect("Tab completes, Enter runs, Esc dismisses", start=start)
+        start = peer.mark()
+        peer.send("\t")
+        peer.expect("> /model ", start=start)
+        screen = peer.expect_visible("Ready  fixture/fixture")
+        self.assertNotIn("switch models", "\n".join(screen), screen)
+        start = peer.mark()
+        peer.send("\r")
+        peer.expect("Pick a model", start=start)
+        peer.send(b"\x1b")
+        peer.expect("Ready  fixture/fixture", start=start)
+        self.quit(peer)
+
+    def test_tui_enter_runs_the_highlighted_completion(self):
+        peer = self.tui()
+        start = peer.mark()
+        peer.send("/m")
+        peer.expect("Tab completes", start=start)
+        peer.send("\r")
+        peer.expect("Pick a model", start=start)
+        peer.send(b"\x1b")
+        self.quit(peer)
+
+    def test_tui_slash_lists_every_command_and_arrows_move_the_highlight(self):
+        peer = self.tui()
+        start = peer.mark()
+        peer.send("/")
+        screen = peer.expect_visible("Tab completes")
+        joined = "\n".join(screen)
+        for usage in ("> /model [PROVIDER/MODEL]", "  /quit", "  /hotkeys", "  /config", "  /logout [PROVIDER]"):
+            self.assertIn(usage, joined, screen)
+        start = peer.mark()
+        peer.send(b"\x1b[B")
+        peer.expect("> /quit", start=start)
+        peer.send("\r")
+        self.restored(peer)
+        if not IS_WINDOWS:
+            peer.expect(b"\x1b[?1049l")
+
+    def test_tui_escape_dismisses_completion_and_enter_sends_the_prompt(self):
+        peer = self.tui()
+        start = peer.mark()
+        peer.send("/q")
+        peer.expect("> /quit", start=start)
+        start = peer.mark()
+        peer.send(b"\x1b")
+        peer.expect("Ready  fixture/fixture", start=start)
+        screen = peer.expect_visible("Ready  fixture/fixture")
+        self.assertNotIn("leave foo", "\n".join(screen), screen)
+        start = self.submit(peer, "")
+        peer.expect("answer: /q", start=start)
+        peer.expect("Completed", start=start)
+        self.quit(peer)
+
+    def test_tui_tab_without_a_completion_inserts_a_space(self):
+        peer = self.tui()
+        start = peer.mark()
+        peer.send("a\tb")
+        peer.expect("> a b", start=start)
+        start = self.submit(peer, "")
+        peer.expect("answer: a b", start=start)
+        self.quit(peer)
+
     def test_tui_quit_and_exit_restore_the_terminal(self):
         for command in ("/quit", "/exit"):
             with self.subTest(command=command):

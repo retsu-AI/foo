@@ -107,6 +107,8 @@ const commands = [_]Spec{
 
 comptime {
     for (std.enums.values(Command)) |command| _ = spec(command);
+    // The completion list shows an alias with the primary name's argument after it.
+    for (commands) |entry| std.debug.assert(std.mem.startsWith(u8, entry.usage, entry.names[0]));
 }
 
 fn spec(command: Command) Spec {
@@ -128,6 +130,34 @@ fn parseCommand(line: []const u8) ?Parsed {
             return .{ .command = entry.command, .rest = std.mem.trimStart(u8, trimmed[end..], whitespace) };
     };
     return null;
+}
+
+const Match = struct { spec: usize, name: []const u8 };
+const Matches = struct {
+    items: [commands.len]Match = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const Matches) []const Match {
+        return self.items[0..self.len];
+    }
+};
+
+/// The commands a partly typed first token could become: per registry entry, the first of its
+/// names that starts with the text, in table order. Only a lone `/token` with no whitespace after
+/// it completes, so a prompt that mentions a path or a command never does.
+fn completions(line: []const u8) Matches {
+    var found: Matches = .{};
+    const typed = std.mem.trimStart(u8, line, " ");
+    if (!std.mem.startsWith(u8, typed, "/") or std.mem.indexOfAny(u8, typed, " \t\r\n") != null) return found;
+    for (commands, 0..) |entry, index| {
+        for (entry.names) |name| {
+            if (!std.mem.startsWith(u8, name, typed)) continue;
+            found.items[found.len] = .{ .spec = index, .name = name };
+            found.len += 1;
+            break;
+        }
+    }
+    return found;
 }
 
 /// Borrows the supplied session, settings, history and services through teardown.
@@ -269,6 +299,7 @@ const Ui = struct {
     notice: ?Notice = null,
     reason: [1024]u8 = undefined,
     picker: ?Picker = null,
+    completion: struct { cursor: usize = 0, dismissed: bool = false } = .{},
     selected_bytes: [selected_capacity]u8 = undefined,
     selected_len: usize = 0,
 
@@ -319,8 +350,7 @@ const Ui = struct {
         invocation.messages = self.history.messages.items;
         self.active = try runtime.Run.start(self.allocator, self.operation, self.options.runner, invocation, self.editor.items, self.history.budget);
         self.next_run = std.math.add(u64, run_id, 1) catch null;
-        self.editor.clearRetainingCapacity();
-        self.cursor = 0;
+        self.clearEditor();
         self.frame.scroll = 0;
     }
 
@@ -328,6 +358,8 @@ const Ui = struct {
         self.notice = null;
         self.dirty = true;
         if (self.picker != null) return self.pick(action);
+        const shown = self.completing();
+        if (shown.len != 0 and try self.complete(action, shown.slice())) return;
         switch (action) {
             .key => |key| {
                 const bindings = self.options.settings.keys;
@@ -340,13 +372,56 @@ const Ui = struct {
             },
             .literal => |bytes| try self.insert(bytes),
             .edit => |command| self.edit(command),
+            .complete => try self.insert(" "),
             .favorite => {},
         }
+    }
+
+    /// The completion list, empty unless it is shown: no picker, the cursor at the end of the
+    /// text, and not dismissed since the text last changed.
+    fn completing(self: *const Ui) Matches {
+        if (self.picker != null or self.completion.dismissed or self.cursor != self.editor.items.len) return .{};
+        return completions(self.editor.items);
+    }
+
+    /// Applies `action` to the shown completion list. False when the action is not one the list
+    /// takes, so it edits the prompt as usual.
+    fn complete(self: *Ui, action: keys.Action, matches: []const Match) foo.io.Error!bool {
+        const bindings = self.options.settings.keys;
+        const cursor = @min(self.completion.cursor, matches.len - 1);
+        switch (action) {
+            .edit => |command| switch (command) {
+                .up => self.completion.cursor = cursor -| 1,
+                .down => self.completion.cursor = @min(cursor + 1, matches.len - 1),
+                else => return false,
+            },
+            .complete => {
+                const entry = commands[matches[cursor].spec];
+                try self.replaceEditor(matches[cursor].name);
+                if (entry.argument == .one_token) try self.insert(" ");
+            },
+            .key => |key| {
+                if (key == bindings.submit) {
+                    try self.replaceEditor(matches[cursor].name);
+                    try self.submit();
+                } else if (key == .escape and key != bindings.quit) {
+                    self.completion.dismissed = true;
+                } else return false;
+            },
+            .literal, .favorite => return false,
+        }
+        return true;
+    }
+
+    fn replaceEditor(self: *Ui, bytes: []const u8) foo.io.Error!void {
+        self.clearEditor();
+        try self.insert(bytes);
     }
 
     fn clearEditor(self: *Ui) void {
         self.editor.clearRetainingCapacity();
         self.cursor = 0;
+        self.completion = .{};
     }
 
     /// Text for the transcript pane only. History, the journal, and the model never see it.
@@ -528,6 +603,7 @@ const Ui = struct {
                 try picker.refilter(self.allocator);
                 picker.seek(provider_copy, id_copy);
             },
+            .complete => {},
         }
     }
 
@@ -539,6 +615,7 @@ const Ui = struct {
         }
         try self.editor.insertSlice(self.allocator, self.cursor, bytes);
         self.cursor += bytes.len;
+        self.completion = .{};
     }
 
     fn edit(self: *Ui, command: keys.Edit) void {
@@ -559,9 +636,11 @@ const Ui = struct {
                 const previous = text.previous(bytes, self.cursor);
                 self.editor.replaceRangeAssumeCapacity(previous, self.cursor - previous, "");
                 self.cursor = previous;
+                self.completion = .{};
             },
             .delete => if (self.cursor < bytes.len) {
                 self.editor.replaceRangeAssumeCapacity(self.cursor, text.cluster(bytes[self.cursor..]).length, "");
+                self.completion = .{};
             },
             .up => if (start != 0) {
                 const before = lineStart(bytes, start - 1);
@@ -633,12 +712,13 @@ const Ui = struct {
     fn status(self: *Ui) view.StatusView {
         const current = self.state();
         const suffix = if (self.notice != null and !self.notice.?.failed) "" else self.selected();
-        return .{ .text = current.label, .suffix = suffix, .failed = current.failed, .wrap = self.notice != null or self.picker != null };
+        return .{ .text = current.label, .suffix = suffix, .failed = current.failed, .wrap = self.notice != null or self.picker != null or self.completing().len != 0 };
     }
 
     fn state(self: *Ui) Status {
         if (self.notice) |notice| return .{ .label = notice.text, .failed = notice.failed };
         if (self.picker) |picker| return .{ .label = view.picker_text.get(picker.items).hint };
+        if (self.completing().len != 0) return .{ .label = "Tab completes, Enter runs, Esc dismisses" };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
         const outcome = self.last orelse return .{ .label = "Ready" };
         if (outcome.uncertain_effects) return .{ .label = "Interrupted (uncertain tool effects)", .failed = true };
@@ -667,9 +747,10 @@ fn writeHotkeys(writer: *std.Io.Writer, bindings: @FieldType(config.Tui, "keys")
         .{ @tagName(bindings.cancel), "cancel the run" },
         .{ @tagName(bindings.quit), "quit" },
         .{ "page up, page down", "scroll the transcript" },
+        .{ "tab", "complete a command" },
         .{ "arrows, home, end", "move in the editor or the picker" },
         .{ "ctrl+f", "toggle a favorite in the model picker" },
-        .{ "escape", "close the picker" },
+        .{ "escape", "close the picker or the completion list" },
     };
     var labels: [commands.len][64]u8 = undefined;
     var names: [commands.len][]const u8 = undefined;
@@ -718,6 +799,25 @@ test "a command is the first token when it is a registered name" {
     try expectCommand("/logout other", .logout, "other");
     try std.testing.expectEqual(null, parseCommand("/exits"));
     try std.testing.expectEqual(null, parseCommand("/"));
+}
+
+fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
+    const found = completions(line);
+    try std.testing.expectEqual(expected.len, found.len);
+    for (expected, found.slice()) |name, match| try std.testing.expectEqualStrings(name, match.name);
+}
+
+test "a typed command prefix completes to every entry with a name it starts" {
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout" });
+    try expectCompletions("/m", &.{"/model"});
+    try expectCompletions("/e", &.{"/exit"});
+    try expectCompletions("/lo", &.{"/logout"});
+    try expectCompletions("/model", &.{"/model"});
+    try expectCompletions("  /m", &.{"/model"});
+    try expectCompletions("/model ", &.{});
+    try expectCompletions("/zzz", &.{});
+    try expectCompletions("say /m", &.{});
+    try expectCompletions("", &.{});
 }
 
 test "the registry decides which arguments a command takes" {
@@ -835,7 +935,17 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
                     .scroll = &picker.scroll,
                     .current = ui.selected(),
                 } else null;
-                try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, if (no_color) null else options.settings.colors);
+                const matches = ui.completing();
+                var completion_rows: [commands.len]view.CompletionRow = undefined;
+                for (matches.slice(), completion_rows[0..matches.len]) |match, *row| {
+                    const entry = commands[match.spec];
+                    row.* = .{ .name = match.name, .argument = entry.usage[entry.names[0].len..], .summary = entry.summary };
+                }
+                const completion: ?view.CompletionView = if (matches.len != 0) .{
+                    .rows = completion_rows[0..matches.len],
+                    .cursor = @min(ui.completion.cursor, matches.len - 1),
+                } else null;
+                try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, completion, if (no_color) null else options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);
                 ui.dirty = false;
                 next_frame = now +| frame_interval_ms;

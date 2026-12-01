@@ -6,6 +6,8 @@ The TUI has one slash command, `/model`. The full set that Pi, OpenCode, and Cod
 
 A command is the first whitespace-delimited token of the trimmed editor text when that token is `/` followed by a registered name or alias. `/modelx` and `say /model` are prompts, so a line that starts with a path is still a prompt.
 
+A lone `/` followed by a partial name, with the cursor at the end, shows the registered commands that start with that text above the editor. Tab inserts the highlighted name and Enter runs it. A prefix that matches no name lists nothing and stays a prompt.
+
 The parser returns the command and the rest of the line. Each handler tokenizes its own argument. A one-token command with more tokens prints its usage line, as `/model a b` prints `usage: /model [PROVIDER/MODEL]`, and keeps the editor text. A handler that reads its argument copies it before it clears the editor.
 
 Each handler owns its busy rule. `Ui.submit` runs the parser before the `active`, `history_incomplete`, and budget checks, so nothing else enforces it. `refuse` prints `busy` in the status row and keeps the editor text. `allow` runs the command during a run.

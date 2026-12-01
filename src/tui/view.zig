@@ -149,6 +149,15 @@ pub const PickerView = struct {
     current: []const u8,
 };
 
+/// One completion row: the matched name, the rest of its usage, and its summary.
+pub const CompletionRow = struct { name: []const u8, argument: []const u8, summary: []const u8 };
+
+/// The commands the editor text could complete to, drawn above the editor.
+pub const CompletionView = struct {
+    rows: []const CompletionRow,
+    cursor: usize,
+};
+
 /// The longest prefix of `bytes` that fits `width` cells, so a pane row never wraps.
 pub fn clip(bytes: []const u8, width: usize) []const u8 {
     var at: usize = 0;
@@ -332,6 +341,7 @@ pub const Frame = struct {
         cursor: usize,
         status: StatusView,
         picker: ?PickerView,
+        completion: ?CompletionView,
         colors: ?@FieldType(config.Tui, "colors"),
     ) !void {
         const a = self.allocator;
@@ -365,10 +375,14 @@ pub const Frame = struct {
         var editor_cursor: Position = .{ .line = height + point.line - editor_start, .column = point.column };
         if (picker) |list| {
             if (self.layoutPicker(list, width, height)) |filter_cursor| editor_cursor = filter_cursor;
-        }
+        } else if (completion) |list| self.layoutCompletion(list, width, height);
+        // The completion list takes the bottom rows of the pane, over the newest transcript rows.
+        const completion_start = height - @min(height, self.picker.total);
         for (0..size.rows) |line| {
             const row: *const Row = if (line < height and picker != null)
                 (if (line < self.picker.total) self.picker.row(line) else &Row.empty)
+            else if (line < height and completion != null and line >= completion_start)
+                self.picker.row(line - completion_start)
             else if (line < height)
                 self.transcriptRow(log, pane, line)
             else if (line < height + editor_height)
@@ -483,6 +497,25 @@ pub const Frame = struct {
             _ = self.picker.cells(clip(writer.buffered(), width), null);
         }
         return filter_cursor;
+    }
+
+    /// Fills the picker layout with up to `height` completion rows, the cursor row kept in view.
+    fn layoutCompletion(self: *Frame, list: CompletionView, width: usize, height: usize) void {
+        self.picker.reset(width);
+        var usage: usize = 0;
+        for (list.rows) |row| usage = @max(usage, columns(row.name) + columns(row.argument));
+        const shown = @min(height, list.rows.len);
+        const first = (list.cursor + 1) -| shown;
+        for (list.rows[first..][0..shown], first..) |row, index| {
+            var buffer: [row_bytes]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buffer);
+            const marker: []const u8 = if (index == list.cursor) "> " else "  ";
+            writer.print("{s}{s}{s}", .{ marker, row.name, row.argument }) catch {};
+            writer.splatByteAll(' ', (usage + 2) -| (columns(row.name) + columns(row.argument))) catch {};
+            writer.writeAll(row.summary) catch {};
+            self.picker.start(if (index == list.cursor) .tool else .status);
+            _ = self.picker.cells(clip(writer.buffered(), width), null);
+        }
     }
 
     fn modelRow(writer: *std.Io.Writer, choice: Choice, marker: []const u8, widths: [2]usize, current: []const u8) void {

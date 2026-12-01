@@ -22,6 +22,8 @@ The host supplies this through `Options.models` and `Options.selected`; without 
 
 `commands` in `root.zig` is the registry. Each `Spec` names a `Command`, its name and aliases, a usage synopsis, a one-line summary, a busy rule (`allow` or `refuse`), and an argument shape (`none` or `one_token`). `parseCommand` matches the first token of the trimmed editor text against every name, so `/modelx`, `say /model`, and a line that starts with a path are prompts. `Ui.submit` applies the table in one place, before any run checks: a line the argument shape rejects shows `usage: <synopsis>`, and a `refuse` command during a run shows `busy`. In both cases the editor keeps the text. A new command adds an enum member, a table row, and a handler arm.
 
+Typing a command prefix completes it. While the editor holds only `/` and a partial name with the cursor at its end, the rows above the editor list each command with a name that starts with that text, in registry order, and highlight the first. `/` lists every command, and `/e` lists `/exit`. Up and Down move the highlight. Tab replaces the text with the highlighted name, plus a space when the command takes an argument. Enter replaces it and submits, so `/m` and Enter opens the model picker. Escape hides the list until the text changes. When nothing is listed, Tab inserts a space. A paste always turns Tab into a space. `completions` derives the list from the editor text, so the UI stores only the highlight and the dismissal.
+
 | Command | While a run is active | Effect |
 | --- | --- | --- |
 | `/model [PROVIDER/MODEL]` | refused | Switches models or opens the model picker. |
