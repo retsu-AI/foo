@@ -98,6 +98,34 @@ pub const Choice = struct {
     favorite: bool = false,
 };
 
+/// One stored login, as `foo auth list` shows it. Slices belong to the host until its next listing.
+pub const Login = struct {
+    provider: []const u8,
+    method: enum { api_key, oauth },
+    /// For example "no expiry" or "expires in 3h".
+    detail: []const u8,
+};
+
+/// What a picker lists. The tag is its purpose.
+pub const Items = union(enum) { model: []const Choice, logout: []const Login };
+pub const Purpose = std.meta.Tag(Items);
+
+pub const PickerText = struct { prefix: []const u8, hint: []const u8, empty: []const u8, unmatched: []const u8 };
+pub const picker_text: std.EnumArray(Purpose, PickerText) = .init(.{
+    .model = .{
+        .prefix = "Model: ",
+        .hint = "Pick a model: type to filter, Enter selects, Ctrl+F favorites, Esc closes",
+        .empty = "No model is ready. Run foo models --all to see what each provider needs",
+        .unmatched = "No model matches the filter",
+    },
+    .logout = .{
+        .prefix = "Provider: ",
+        .hint = "Pick a login to remove: type to filter, Enter logs out, Esc closes",
+        .empty = "No stored login. Run foo auth login to add one",
+        .unmatched = "No login matches the filter",
+    },
+});
+
 /// The status row. `text` then two spaces and `suffix` when both fit. When space is short the
 /// suffix goes first; then a `wrap`ping text takes up to `status_rows` rows, a fixed one is clipped.
 pub const StatusView = struct {
@@ -110,14 +138,14 @@ pub const StatusView = struct {
 
 /// What the picker pane shows in place of the transcript.
 pub const PickerView = struct {
-    rows: []const Choice,
+    items: Items,
+    /// Indexes into `items` that pass the filter.
+    rows: []const usize,
     filter: []const u8,
     cursor: usize,
     scroll: *usize,
     /// The `provider/id` behind the next run, marked `current`.
     current: []const u8,
-    /// Shown when no row is ready at all, before any filter applies.
-    empty: []const u8,
 };
 
 /// The longest prefix of `bytes` that fits `width` cells, so a pane row never wraps.
@@ -414,44 +442,59 @@ pub const Frame = struct {
     fn layoutPicker(self: *Frame, list: PickerView, width: usize, height: usize) ?Position {
         self.picker.reset(width);
         if (height == 0) return null;
-        const filter_prefix = "Model: ";
+        const words = picker_text.get(list.items);
         self.picker.start(.status);
-        _ = self.picker.cells(clip(filter_prefix, width), null);
+        _ = self.picker.cells(clip(words.prefix, width), null);
         _ = self.picker.cells(clip(list.filter, width -| self.picker.row(0).columns), null);
         const filter_cursor: Position = .{ .line = 0, .column = self.picker.row(0).columns };
         const body = height - 1;
         if (list.rows.len == 0) {
-            _ = self.wrapped(&self.picker, .@"error", if (list.filter.len == 0) list.empty else "No model matches the filter", width, body);
+            _ = self.wrapped(&self.picker, .@"error", if (list.filter.len == 0) words.empty else words.unmatched, width, body);
             return filter_cursor;
         }
         var widths: [2]usize = .{ 0, 0 };
-        for (list.rows) |choice| {
-            widths[0] = @max(widths[0], @min(48, choice.provider.len + 1 + choice.id.len));
-            widths[1] = @max(widths[1], @min(32, choice.name.len));
-        }
+        for (list.rows) |item| switch (list.items) {
+            .model => |all| {
+                widths[0] = @max(widths[0], @min(48, all[item].provider.len + 1 + all[item].id.len));
+                widths[1] = @max(widths[1], @min(32, all[item].name.len));
+            },
+            .logout => |all| widths[0] = @max(widths[0], @min(48, all[item].provider.len)),
+        };
         if (body == 0) return filter_cursor;
         list.scroll.* = @min(list.scroll.*, list.rows.len -| body);
         if (list.cursor < list.scroll.*) list.scroll.* = list.cursor;
         if (list.cursor >= list.scroll.* + body) list.scroll.* = list.cursor + 1 - body;
         const end = @min(list.rows.len, list.scroll.* + body);
-        for (list.rows[list.scroll.*..end], list.scroll.*..) |choice, index| {
+        for (list.rows[list.scroll.*..end], list.scroll.*..) |item, index| {
             var buffer: [row_bytes]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&buffer);
             const marker: []const u8 = if (index == list.cursor) "> " else "  ";
-            const favorite: []const u8 = if (choice.favorite) "* " else "  ";
-            writer.print("{s}{s}{s}/{s}", .{ marker, favorite, choice.provider, choice.id }) catch {};
-            writer.splatByteAll(' ', (widths[0] + 2) -| (choice.provider.len + 1 + choice.id.len)) catch {};
-            writer.print("{s}", .{choice.name}) catch {};
-            writer.splatByteAll(' ', (widths[1] + 2) -| choice.name.len) catch {};
-            writer.print("{s:<6}", .{choice.context}) catch {};
-            const is_current = choice.provider.len + 1 + choice.id.len == list.current.len and
-                std.mem.startsWith(u8, list.current, choice.provider) and list.current[choice.provider.len] == '/' and
-                std.mem.endsWith(u8, list.current, choice.id);
-            if (is_current) writer.writeAll(" current") catch {};
+            switch (list.items) {
+                .model => |all| modelRow(&writer, all[item], marker, widths, list.current),
+                .logout => |all| {
+                    const login = all[item];
+                    writer.print("{s}{s}", .{ marker, login.provider }) catch {};
+                    writer.splatByteAll(' ', (widths[0] + 2) -| login.provider.len) catch {};
+                    writer.print("{s:<9}{s}", .{ @tagName(login.method), login.detail }) catch {};
+                },
+            }
             self.picker.start(if (index == list.cursor) .tool else .normal);
             _ = self.picker.cells(clip(writer.buffered(), width), null);
         }
         return filter_cursor;
+    }
+
+    fn modelRow(writer: *std.Io.Writer, choice: Choice, marker: []const u8, widths: [2]usize, current: []const u8) void {
+        const favorite: []const u8 = if (choice.favorite) "* " else "  ";
+        writer.print("{s}{s}{s}/{s}", .{ marker, favorite, choice.provider, choice.id }) catch {};
+        writer.splatByteAll(' ', (widths[0] + 2) -| (choice.provider.len + 1 + choice.id.len)) catch {};
+        writer.print("{s}", .{choice.name}) catch {};
+        writer.splatByteAll(' ', (widths[1] + 2) -| choice.name.len) catch {};
+        writer.print("{s:<6}", .{choice.context}) catch {};
+        const is_current = choice.provider.len + 1 + choice.id.len == current.len and
+            std.mem.startsWith(u8, current, choice.provider) and current[choice.provider.len] == '/' and
+            std.mem.endsWith(u8, current, choice.id);
+        if (is_current) writer.writeAll(" current") catch {};
     }
 
     fn viewport(self: *Frame, height: usize, available: usize) View {

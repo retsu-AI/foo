@@ -169,8 +169,9 @@ const History = struct {
 };
 
 const Picker = struct {
-    all: []const Choice,
-    rows: std.ArrayList(Choice) = .empty,
+    items: view.Items,
+    /// Indexes into `items` that pass the filter.
+    rows: std.ArrayList(usize) = .empty,
     filter: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     scroll: usize = 0,
@@ -182,27 +183,31 @@ const Picker = struct {
 
     fn refilter(self: *Picker, a: std.mem.Allocator) !void {
         self.rows.clearRetainingCapacity();
-        for (self.all) |choice| {
-            if (matches(choice, self.filter.items)) try self.rows.append(a, choice);
+        switch (self.items) {
+            inline else => |all| for (all, 0..) |item, index| {
+                if (matches(item, self.filter.items)) try self.rows.append(a, index);
+            },
         }
         self.cursor = @min(self.cursor, self.rows.items.len -| 1);
     }
 
-    fn matches(choice: Choice, filter: []const u8) bool {
+    fn matches(item: anytype, filter: []const u8) bool {
         if (filter.len == 0) return true;
-        if (std.ascii.findIgnoreCase(choice.name, filter) != null) return true;
+        if (@TypeOf(item) == view.Login) return std.ascii.findIgnoreCase(item.provider, filter) != null;
+        if (std.ascii.findIgnoreCase(item.name, filter) != null) return true;
         var qualified: [512]u8 = undefined;
-        const label = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return false;
+        const label = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ item.provider, item.id }) catch return false;
         return std.ascii.findIgnoreCase(label, filter) != null;
     }
 
-    fn highlighted(self: *const Picker) ?Choice {
+    fn highlighted(self: *const Picker) ?usize {
         return if (self.cursor < self.rows.items.len) self.rows.items[self.cursor] else null;
     }
 
-    /// Keeps the cursor on `provider/id` after the rows change, or at the top.
+    /// Keeps the cursor on the model `provider/id` after the rows change, or at the top.
     fn seek(self: *Picker, provider: []const u8, id: []const u8) void {
-        for (self.rows.items, 0..) |choice, index| {
+        for (self.rows.items, 0..) |item, index| {
+            const choice = self.items.model[item];
             if (std.mem.eql(u8, choice.provider, provider) and std.mem.eql(u8, choice.id, id)) {
                 self.cursor = index;
                 return;
@@ -316,7 +321,7 @@ const Ui = struct {
         self.cursor = 0;
         if (argument.len != 0) return self.switchModel(models, selection[0..argument.len]);
         const all = try models.list_fn(models.context, self.operation);
-        var picker: Picker = .{ .all = all };
+        var picker: Picker = .{ .items = .{ .model = all } };
         errdefer picker.deinit(self.allocator);
         try picker.refilter(self.allocator);
         picker.seek(self.selectedProvider(), self.selectedId());
@@ -370,11 +375,16 @@ const Ui = struct {
                 if (key == bindings.quit) {
                     self.quit = true;
                 } else if (key == bindings.submit) {
-                    const choice = picker.highlighted() orelse return;
-                    var qualified: [512]u8 = undefined;
-                    const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return;
-                    self.closePicker();
-                    try self.switchModel(self.options.models.?, selection);
+                    const item = picker.highlighted() orelse return;
+                    switch (picker.items) {
+                        .model => |all| {
+                            var qualified: [512]u8 = undefined;
+                            const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ all[item].provider, all[item].id }) catch return;
+                            self.closePicker();
+                            try self.switchModel(self.options.models.?, selection);
+                        },
+                        .logout => unreachable,
+                    }
                 } else if (key == .escape or key == bindings.cancel) {
                     self.closePicker();
                 }
@@ -402,7 +412,8 @@ const Ui = struct {
                 .left, .right, .delete => {},
             },
             .favorite => {
-                const choice = picker.highlighted() orelse return;
+                if (picker.items != .model) return;
+                const choice = picker.items.model[picker.highlighted() orelse return];
                 const models = self.options.models.?;
                 if (try models.favorite_fn(models.context, self.operation, choice.provider, choice.id)) |message| {
                     self.warn(message);
@@ -415,7 +426,7 @@ const Ui = struct {
                 const id_copy = id[0..@min(id.len, choice.id.len)];
                 @memcpy(provider_copy, choice.provider[0..provider_copy.len]);
                 @memcpy(id_copy, choice.id[0..id_copy.len]);
-                picker.all = try models.list_fn(models.context, self.operation);
+                picker.items = .{ .model = try models.list_fn(models.context, self.operation) };
                 try picker.refilter(self.allocator);
                 picker.seek(provider_copy, id_copy);
             },
@@ -529,7 +540,7 @@ const Ui = struct {
 
     fn state(self: *Ui) Status {
         if (self.notice) |notice| return .{ .label = notice.text, .failed = notice.failed };
-        if (self.picker != null) return .{ .label = "Pick a model: type to filter, Enter selects, Ctrl+F favorites, Esc closes" };
+        if (self.picker) |picker| return .{ .label = view.picker_text.get(picker.items).hint };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
         const outcome = self.last orelse return .{ .label = "Ready" };
         if (outcome.uncertain_effects) return .{ .label = "Interrupted (uncertain tool effects)", .failed = true };
@@ -658,12 +669,12 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
                 const status = ui.status();
                 output.clearRetainingCapacity();
                 const picker: ?view.PickerView = if (ui.picker) |*picker| .{
+                    .items = picker.items,
                     .rows = picker.rows.items,
                     .filter = picker.filter.items,
                     .cursor = picker.cursor,
                     .scroll = &picker.scroll,
                     .current = ui.selected(),
-                    .empty = "No model is ready. Run foo models --all to see what each provider needs",
                 } else null;
                 try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, if (no_color) null else options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);
