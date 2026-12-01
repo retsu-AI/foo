@@ -6,7 +6,7 @@ nix develop .#ci -c python tests/tui/run.py
 
 The runner builds the probes with the pinned Zig toolchain in Debug and ReleaseSafe. It drives the terminal backend and the TUI through a Unix PTY or a Windows ConPTY. The scripted runner uses the shared event and runner contracts and needs no provider credentials. The Native TUI workflow runs this driver on Linux, macOS, and Windows.
 
-The fixture covers Unicode editing, paste, resize, transcript scrolling, tool and error display, cancellation, redirected streams, and terminal restoration. Unix checks compare the terminal attributes before and after controlled exit. The Windows probe checks saved console modes after it restores them.
+The fixture covers Unicode editing, paste, resize, transcript scrolling, tool and error display, cancellation, redirected streams, terminal restoration, and the `/model` picker with a scripted `tui.Models` (filtering, Ctrl+F favorites, direct switches, `busy`, `unknown model`, history conversion, resize and Escape while open). Unix checks compare the terminal attributes before and after controlled exit. The Windows probe checks saved console modes after it restores them.
 
 Capture the VT streams and an input-to-output sample on the current machine with this command.
 

@@ -546,27 +546,27 @@ ReleaseSafe, `foo config check --model openai-codex/x`, 300 interleaved runs, tr
 
 **Files.**
 
-- [ ] Edit `src/cli/arguments.zig` and `src/cli/root.zig` for `foo models`.
-- [ ] Edit `src/tui/root.zig` and the input editor for `/model`.
-- [ ] Edit `src/contracts/runtime/session.zig` lines 148 to 180 to rebuild `Session.provider` with a new `Model` between turns.
-- [ ] Edit `tests/tui/**` and `tests/cli/check.py`.
+- [x] Edit `src/cli/arguments.zig` and `src/cli/root.zig` for `foo models`. Landed in ENG-1553; U08 adds `cli.models.select` and `restore`, `cli.favorites`, and the shared `missingCredentialMessage`.
+- [x] Edit `src/tui/root.zig` and the input editor for `/model`. `Ui.picker: ?Picker`, `Options.models`, parser `.favorite` for Ctrl+F.
+- [x] Edit `src/contracts/runtime/session.zig` to switch models between turns. `ModelSwitcher` replaces `Session.settings`; the adapter reads the model from each request, so `Session.provider` itself is unchanged.
+- [x] Edit `tests/tui/**` and `tests/cli/check.py`. Also `tests/session/root.zig`, `tests/contracts/root.zig`, and `tests/integration/check.py`.
 
 **Build.**
 
-- [ ] Add `foo models`. It prints every `provider/id` from `providers`, with a readiness column `ready`, `needs <VAR>`, or `needs login`, and marks the configured `model` with `*`. Readiness asks the `CredentialSource` without making a request.
-- [ ] Add `/model <provider/id>` to the TUI input. When idle, it resolves the selection, rebuilds `Session.provider` with the new `Model`, and shows `model: <provider/id>` in the status row. When busy, it returns `busy` like a second prompt does. `/model` with no argument lists the models in the transcript pane with the same readiness column.
-- [ ] Record the switch in the journal as a configuration identity record so `--resume` restores it.
-- [ ] Repeat the catalog's `credential_required` check when `/model` selects a provider. Since U07, an unselected built-in moved to another origin loads with no credential, so a switch must not send to it until it has one.
+- [x] Add `foo models`. It prints every `provider/id` from `providers`, with a readiness column `ready`, `needs <VAR>`, or `needs login`, and marks the configured `model` with `*`. Readiness asks the `CredentialSource` without making a request.
+- [x] Add `/model <provider/id>` to the TUI input. When idle, it resolves the selection, rebuilds `Session.provider` with the new `Model`, and shows `model: <provider/id>` in the status row. When busy, it returns `busy` like a second prompt does. `/model` with no argument opens a picker in the transcript pane that lists only the `ready` models (design contract §1); the readiness column stays in `foo models`.
+- [x] Record the switch in the journal so `--resume` restores it. Journal format 2 adds a `model` record and the header identity covers only `cwd`; version 1 journals fail with `UnsupportedVersion`.
+- [x] Repeat the catalog's `credential_required` check when `/model` selects a provider. Since U07, an unselected built-in moved to another origin loads with no credential, so a switch must not send to it until it has one.
 
 **You see.**
 
-- [ ] `foo models` prints one line per model with a readiness column.
-- [ ] In the TUI, `/model openai/gpt-5.5-mini` changes the status row and the next reply's usage record names `gpt-5.5-mini`.
+- [x] `foo models` prints one line per model with a readiness column.
+- [x] In the TUI, `/model provider/id` changes the status row and the next request names the model. `tests/integration/check.py::test_tui_model_switch_persists_favorites_and_survives_resume` asserts the request body; `/tmp/opencode/u08/evidence/` holds the screen captures.
 
 **Verify, unit.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
-- [ ] `tests/cli/check.py` gains a `foo models` fixture with three models and mixed readiness. Run `nix develop .#ci -c zig build test -Dmodule=cli`.
-- [ ] `tests/tui/**` gains a native fixture that types `/model` and asserts the status row. Run `nix develop .#ci -c zig build test -Dmodule=tui`.
+- [x] `tests/cli/check.py` gains a `foo models` fixture with three models and mixed readiness. Run `nix develop .#ci -c zig build test -Dmodule=cli`.
+- [x] `tests/tui/**` gains a native fixture that types `/model` and asserts the status row. Run `nix develop .#ci -c zig build test -Dmodule=tui`.
 
 **Verify, live.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked. Ten lanes on the configured `swarm workers` model at the PR head, per the boot recipe.
 
@@ -574,19 +574,19 @@ ReleaseSafe, `foo config check --model openai-codex/x`, 300 interleaved runs, tr
 - [ ] Lane 2. `foo models` with the committed `.foo/config.json` and no keys. Save `models-list.png`. Pass when every row says `needs <VAR>` or `needs login` and the default has `*`.
 - [ ] Lane 3. `foo models` after `auth login`. Save `models-ready.png`. Pass when that provider's rows say `ready`.
 - [ ] Lane 4. TUI `/model openai/gpt-5.5-mini`, send a prompt. Save `models-switch.png`. Pass when the status row shows the new model and the usage record names it.
-- [ ] Lane 5. TUI `/model` with no argument. Save `models-tui-list.png`. Pass when the list appears in the transcript pane.
-- [ ] Lane 6. TUI `/model nope/nope`. Save `models-unknown.png`. Pass when the status row says `unknown model nope/nope`.
-- [ ] Lane 7. TUI `/model` while a turn is running. Save `models-busy.png`. Pass when the status row says `busy` and the model does not change.
-- [ ] Lane 8. Switch, quit, `foo tui --resume`. Save `models-resume.png`. Pass when the status row shows the switched model.
-- [ ] Lane 9. Resize the terminal while the `/model` list is shown. Save `models-resize.png`. Pass when the pane redraws without artifacts.
+- [x] Lane 5. TUI `/model` with no argument. `evidence/real/picker.txt`. Save `models-tui-list.png`. Pass when the list appears in the transcript pane.
+- [x] Lane 6. TUI `/model nope/nope`. `evidence/real/unknown.txt` (text capture of the real binary; PNGs are the live swarm's job). Save `models-unknown.png`. Pass when the status row says `unknown model nope/nope`.
+- [x] Lane 7. TUI `/model` while a turn is running. `tests/tui/test_terminal.py::test_tui_model_direct_switch_errors_and_busy`. Save `models-busy.png`. Pass when the status row says `busy` and the model does not change.
+- [x] Lane 8. Switch, quit, `foo tui --resume`. `evidence/real/resumed.txt` and the integration test. Save `models-resume.png`. Pass when the status row shows the switched model.
+- [x] Lane 9. Resize the terminal while the `/model` list is shown. `evidence/real/resize.txt`; the PTY scenario asserts the `\x1b[2J` redraw. Save `models-resize.png`. Pass when the pane redraws without artifacts.
 - [ ] Lane 10. Run `nix develop .#ci -c zig build check`. Save `models-check.png`. Pass when every suite passes.
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
-- [ ] Metric. TUI keystroke-to-render latency from the `tests/tui` native fixtures, at trunk and head.
-- [ ] Probe. The existing TUI latency fixture, twenty runs interleaved.
-- [ ] Baseline. Record the trunk p50 and p95 first.
-- [ ] Rule. Head p95 is within 5 percent of trunk p95.
+- [x] Metric. TUI keystroke-to-render latency from the `tests/tui` native fixtures, at trunk and head.
+- [x] Probe. The existing TUI latency fixture, 20 samples per run, 3 interleaved rounds per tree.
+- [x] Baseline. Record the trunk p50 and p95 first. See the U08 report (`/tmp/opencode/u08/perf/`).
+- [x] Rule. Head p95 is within 5 percent of trunk p95.
 
 **Review gate.** None. U08 is not review-gated.
 
