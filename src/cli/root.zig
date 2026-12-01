@@ -610,9 +610,15 @@ fn runAuth(a: std.mem.Allocator, operation: foo.io.Context, streams: Streams, op
     };
 }
 
-/// The `foo auth login` table. Derived from the registry and the flows, never hand-written.
 fn listProviders(a: std.mem.Allocator, operation: foo.io.Context, streams: Streams, registry: []const auth.Flow) Exit {
+    return print(streams, operation, providerTable(a, registry) catch |err| return failed(streams, operation, err));
+}
+
+/// The `foo auth login` table, which the TUI `/login` shows too. Derived from the registry and the
+/// flows, never hand-written.
+pub fn providerTable(a: std.mem.Allocator, registry: []const auth.Flow) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
     var widths: [3]usize = .{ "PROVIDER".len, "NAME".len, "LOGIN".len };
     for (builtins.all) |entry| {
         widths[0] = @max(widths[0], entry.record.id.len);
@@ -632,12 +638,12 @@ fn listProviders(a: std.mem.Allocator, operation: foo.io.Context, streams: Strea
             try writer.writeByte('\n');
         }
     };
-    Line.write(&out.writer, widths, .{ "PROVIDER", "NAME", "LOGIN" }, &.{"ENVIRONMENT"}) catch return failed(streams, operation, error.OutOfMemory);
+    Line.write(&out.writer, widths, .{ "PROVIDER", "NAME", "LOGIN" }, &.{"ENVIRONMENT"}) catch return error.OutOfMemory;
     for (builtins.all) |entry| {
         const methods = loginMethods(auth.findFlow(registry, entry.record.id));
-        Line.write(&out.writer, widths, .{ entry.record.id, entry.record.name, methods }, entry.record.env) catch return failed(streams, operation, error.OutOfMemory);
+        Line.write(&out.writer, widths, .{ entry.record.id, entry.record.name, methods }, entry.record.env) catch return error.OutOfMemory;
     }
-    return print(streams, operation, out.written());
+    return out.written();
 }
 
 fn loginMethods(flow: ?auth.Flow) []const u8 {

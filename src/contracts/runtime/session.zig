@@ -828,3 +828,55 @@ pub const AuthView = struct {
         return failed.message;
     }
 };
+
+/// The host side of `/login`: the `foo auth login` provider table and plan, and the store.
+pub const LoginView = struct {
+    app: *App,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(app: *App) LoginView {
+        return .{ .app = app, .arena = .init(app.allocator) };
+    }
+
+    pub fn deinit(self: *LoginView) void {
+        self.arena.deinit();
+    }
+
+    pub fn interface(self: *LoginView) tui.LoginHost {
+        return .{ .context = self, .providers_fn = providerList, .plan_fn = plan, .put_key_fn = putKey };
+    }
+
+    fn providerList(raw: *anyopaque, operation: io.Context) io.Error![]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        _ = self.arena.reset(.retain_capacity);
+        const table = try cli.providerTable(self.arena.allocator(), self.app.authentication.registry);
+        return std.mem.trimEnd(u8, table, "\n");
+    }
+
+    fn plan(raw: *anyopaque, operation: io.Context, provider: []const u8) io.Error!tui.LoginPlan {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        if (self.app.authentication.store == null) return .{ .failed = AuthView.no_store };
+        if (!cli.login.isBuiltin(provider)) return .{ .failed = try cli.login.unknownProvider(a, provider, "Run /login to list providers") };
+        return switch (try cli.login.plan(a, provider, .auto, auth.findFlow(self.app.authentication.registry, provider), true)) {
+            .api_key => .api_key,
+            .oauth => .{ .failed = try std.fmt.allocPrint(a, "{s} logs in through a browser. Run foo auth login {s}", .{ provider, provider }) },
+            .refuse => |message| .{ .failed = message },
+        };
+    }
+
+    fn putKey(raw: *anyopaque, operation: io.Context, provider: []const u8, key: []const u8) io.Error!?[]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const store = self.app.authentication.store orelse return AuthView.no_store;
+        store.put(a, operation, provider, .{ .api_key = key }) catch |err| return switch (err) {
+            error.InvalidInput => "the API key holds spaces or control characters",
+            else => (cli.authFailureMessage(a, store, err) catch |shared| return shared).message,
+        };
+        return null;
+    }
+};

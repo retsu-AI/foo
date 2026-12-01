@@ -34,6 +34,10 @@ pub fn unknownProvider(a: std.mem.Allocator, id: []const u8, hint: []const u8) s
     return std.fmt.allocPrint(a, "unknown provider {s}. {s}", .{ id, hint });
 }
 
+pub fn isBuiltin(id: []const u8) bool {
+    return builtins.find(id) != null;
+}
+
 const max_edits = 2;
 
 pub fn suggestion(id: []const u8) ?[]const u8 {

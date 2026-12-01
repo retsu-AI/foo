@@ -60,6 +60,19 @@ pub const Config = struct {
     json_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const u8,
 };
 
+/// How `/login PROVIDER` logs in, or the status row sentence when it cannot.
+pub const LoginPlan = union(enum) { api_key, failed: []const u8 };
+
+/// The host side of `/login`. Returned slices stay valid until the next call on the same context.
+pub const LoginHost = struct {
+    context: *anyopaque,
+    /// The providers and their login methods, as `foo auth login` lists them.
+    providers_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const u8,
+    plan_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!LoginPlan,
+    /// Stores `key` for the provider. Null when stored, else the sentence.
+    put_key_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -73,11 +86,13 @@ pub const Options = struct {
     models: ?Models = null,
     config: ?Config = null,
     auth: ?Auth = null,
+    login: ?LoginHost = null,
 };
 
 const selected_capacity = 256;
+const secret_capacity = 16 * 1024;
 
-const Command = enum { model, quit, hotkeys, config, logout };
+const Command = enum { model, quit, hotkeys, config, logout, login };
 
 const Spec = struct {
     command: Command,
@@ -103,6 +118,7 @@ const commands = [_]Spec{
     .{ .command = .hotkeys, .names = &.{"/hotkeys"}, .usage = "/hotkeys", .summary = "list keys and commands", .busy = .allow, .argument = .none },
     .{ .command = .config, .names = &.{"/config"}, .usage = "/config", .summary = "show the effective configuration, secrets redacted", .busy = .allow, .argument = .none },
     .{ .command = .logout, .names = &.{"/logout"}, .usage = "/logout [PROVIDER]", .summary = "remove a stored login, or pick one", .busy = .refuse, .argument = .one_token },
+    .{ .command = .login, .names = &.{"/login"}, .usage = "/login [PROVIDER]", .summary = "log in to a provider, or list providers", .busy = .refuse, .argument = .one_token },
 };
 
 comptime {
@@ -302,8 +318,31 @@ const Ui = struct {
     completion: struct { cursor: usize = 0, dismissed: bool = false } = .{},
     selected_bytes: [selected_capacity]u8 = undefined,
     selected_len: usize = 0,
+    /// Set while `/login PROVIDER` reads an API key. Its bytes never reach the log, history, or terminal.
+    secret: ?*Secret = null,
 
     const Notice = struct { text: []const u8, failed: bool = true };
+
+    const Secret = struct {
+        provider: [selected_capacity]u8 = undefined,
+        provider_len: usize,
+        bytes: [secret_capacity]u8 = undefined,
+        len: usize = 0,
+        prompt: [selected_capacity + 64]u8 = undefined,
+        prompt_len: usize = 0,
+
+        fn name(self: *const Secret) []const u8 {
+            return self.provider[0..self.provider_len];
+        }
+    };
+
+    /// Wipes the key before the memory goes back to the allocator.
+    fn closeSecret(self: *Ui) void {
+        const secret = self.secret orelse return;
+        std.crypto.secureZero(u8, &secret.bytes);
+        self.allocator.destroy(secret);
+        self.secret = null;
+    }
 
     fn closeRun(self: *Ui) void {
         const active = self.active orelse return;
@@ -325,6 +364,7 @@ const Ui = struct {
             switch (parsed.command) {
                 .model => return self.runModelCommand(parsed.rest),
                 .logout => return self.runLogoutCommand(parsed.rest),
+                .login => return self.runLoginCommand(parsed.rest),
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
@@ -357,6 +397,7 @@ const Ui = struct {
     pub fn input(self: *Ui, action: keys.Action) foo.io.Error!void {
         self.notice = null;
         self.dirty = true;
+        if (self.secret != null) return self.typeSecret(action);
         if (self.picker != null) return self.pick(action);
         const shown = self.completing();
         if (shown.len != 0 and try self.complete(action, shown.slice())) return;
@@ -380,7 +421,7 @@ const Ui = struct {
     /// The completion list, empty unless it is shown: no picker, the cursor at the end of the
     /// text, and not dismissed since the text last changed.
     fn completing(self: *const Ui) Matches {
-        if (self.picker != null or self.completion.dismissed or self.cursor != self.editor.items.len) return .{};
+        if (self.picker != null or self.secret != null or self.completion.dismissed or self.cursor != self.editor.items.len) return .{};
         return completions(self.editor.items);
     }
 
@@ -460,6 +501,78 @@ const Ui = struct {
             },
         }
     }
+
+    /// `/login` with no argument lists the providers; with one it starts that provider's login.
+    fn runLoginCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        const host = self.options.login orelse return self.warn("login is unavailable");
+        var provider: [selected_capacity]u8 = undefined;
+        if (argument.len > provider.len) return self.warn("provider name is too long");
+        @memcpy(provider[0..argument.len], argument);
+        const name = provider[0..argument.len];
+        self.clearEditor();
+        if (name.len == 0) return self.hostText(try host.providers_fn(host.context, self.operation));
+        switch (try host.plan_fn(host.context, self.operation, name)) {
+            .failed => |message| self.warn(message),
+            .api_key => {
+                const secret = try self.allocator.create(Secret);
+                secret.* = .{ .provider_len = name.len };
+                @memcpy(secret.provider[0..name.len], name);
+                secret.prompt_len = (std.fmt.bufPrint(&secret.prompt, "API key for {s}: Enter saves, Esc cancels", .{name}) catch unreachable).len;
+                self.secret = secret;
+            },
+        }
+    }
+
+    /// Keys while `/login` reads an API key: they edit the hidden buffer, never the editor.
+    fn typeSecret(self: *Ui, action: keys.Action) foo.io.Error!void {
+        const secret = self.secret.?;
+        const bindings = self.options.settings.keys;
+        switch (action) {
+            .key => |key| {
+                if (key == bindings.quit) {
+                    self.quit = true;
+                } else if (key == bindings.submit) {
+                    if (secret.len == 0) return self.warn("type the API key, or press Esc to cancel");
+                    var provider: [selected_capacity]u8 = undefined;
+                    const name = provider[0..secret.provider_len];
+                    @memcpy(name, secret.name());
+                    const host = self.options.login.?;
+                    const failure = host.put_key_fn(host.context, self.operation, name, secret.bytes[0..secret.len]);
+                    self.closeSecret();
+                    if (try failure) |message| return self.warn(message);
+                    const label = std.fmt.bufPrint(&self.reason, "logged in to {s}", .{name}) catch &self.reason;
+                    self.notice = .{ .text = label, .failed = false };
+                } else if (key == .escape or key == bindings.cancel) {
+                    self.closeSecret();
+                    self.notice = .{ .text = "login cancelled", .failed = false };
+                }
+            },
+            .literal => |bytes| {
+                // A pasted key often ends in a newline.
+                if (std.mem.indexOfScalar(u8, bytes, '\n') != null) return;
+                if (bytes.len > secret.bytes.len - secret.len) return self.warn("API key is too long");
+                @memcpy(secret.bytes[secret.len..][0..bytes.len], bytes);
+                secret.len += bytes.len;
+            },
+            .edit => |command| if (command == .backspace) {
+                const previous = text.previous(secret.bytes[0..secret.len], secret.len);
+                std.crypto.secureZero(u8, secret.bytes[previous..secret.len]);
+                secret.len = previous;
+            },
+            .complete, .favorite => {},
+        }
+    }
+
+    /// What the editor row shows: the prompt, or one bullet per key byte while `/login` reads a key.
+    fn shownEditor(self: *const Ui, mask: *[masked_bullets * bullet.len]u8) struct { bytes: []const u8, cursor: usize } {
+        const secret = self.secret orelse return .{ .bytes = self.editor.items, .cursor = self.cursor };
+        const count = @min(secret.len, masked_bullets);
+        for (0..count) |index| @memcpy(mask[index * bullet.len ..][0..bullet.len], bullet);
+        return .{ .bytes = mask[0 .. count * bullet.len], .cursor = count * bullet.len };
+    }
+
+    const bullet = "•";
+    const masked_bullets = 64;
 
     fn logout(self: *Ui, host: Auth, provider: []const u8) foo.io.Error!void {
         switch (try host.logout_fn(host.context, self.operation, provider)) {
@@ -712,11 +825,12 @@ const Ui = struct {
     fn status(self: *Ui) view.StatusView {
         const current = self.state();
         const suffix = if (self.notice != null and !self.notice.?.failed) "" else self.selected();
-        return .{ .text = current.label, .suffix = suffix, .failed = current.failed, .wrap = self.notice != null or self.picker != null or self.completing().len != 0 };
+        return .{ .text = current.label, .suffix = suffix, .failed = current.failed, .wrap = self.notice != null or self.picker != null or self.secret != null or self.completing().len != 0 };
     }
 
     fn state(self: *Ui) Status {
         if (self.notice) |notice| return .{ .label = notice.text, .failed = notice.failed };
+        if (self.secret) |secret| return .{ .label = secret.prompt[0..secret.prompt_len] };
         if (self.picker) |picker| return .{ .label = view.picker_text.get(picker.items).hint };
         if (self.completing().len != 0) return .{ .label = "Tab completes, Enter runs, Esc dismisses" };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
@@ -797,6 +911,7 @@ test "a command is the first token when it is a registered name" {
     try expectCommand(" /hotkeys", .hotkeys, "");
     try expectCommand("/config now", .config, "now");
     try expectCommand("/logout other", .logout, "other");
+    try expectCommand("/login anthropic", .login, "anthropic");
     try std.testing.expectEqual(null, parseCommand("/exits"));
     try std.testing.expectEqual(null, parseCommand("/"));
 }
@@ -808,10 +923,11 @@ fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
 }
 
 test "a typed command prefix completes to every entry with a name it starts" {
-    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout" });
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login" });
     try expectCompletions("/m", &.{"/model"});
     try expectCompletions("/e", &.{"/exit"});
-    try expectCompletions("/lo", &.{"/logout"});
+    try expectCompletions("/lo", &.{ "/logout", "/login" });
+    try expectCompletions("/logi", &.{"/login"});
     try expectCompletions("/model", &.{"/model"});
     try expectCompletions("  /m", &.{"/model"});
     try expectCompletions("/model ", &.{});
@@ -883,6 +999,7 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
     defer ui.preview.deinit(a);
     defer ui.closeRun();
     defer ui.closePicker();
+    defer ui.closeSecret();
     ui.setSelected(options.selected);
     for (options.input.messages) |message| {
         try ui.history.budget.take(runtime.messageBytes(message));
@@ -945,7 +1062,9 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
                     .rows = completion_rows[0..matches.len],
                     .cursor = @min(ui.completion.cursor, matches.len - 1),
                 } else null;
-                try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, completion, if (no_color) null else options.settings.colors);
+                var mask: [Ui.masked_bullets * Ui.bullet.len]u8 = undefined;
+                const shown = ui.shownEditor(&mask);
+                try ui.frame.render(&output, size, &ui.log, ui.preview.items, shown.bytes, shown.cursor, status, picker, completion, if (no_color) null else options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);
                 ui.dirty = false;
                 next_frame = now +| frame_interval_ms;

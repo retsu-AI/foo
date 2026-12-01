@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) !void {
     var models: Models = .{ .allocator = init.gpa };
     defer models.deinit();
     var logins: Logins = .{};
+    var login: LoginFixture = .{ .marker = init.environ_map.get("FOO_TUI_TEST_KEY_FILE") };
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -39,6 +40,7 @@ pub fn main(init: std.process.Init) !void {
         .models = models.interface(),
         .config = .{ .context = &fixture, .json_fn = configJson },
         .auth = logins.interface(),
+        .login = login.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -64,6 +66,8 @@ pub fn main(init: std.process.Init) !void {
             options.config = null;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
             options.auth = null;
+        } else if (std.mem.eql(u8, argument, "--no-login")) {
+            options.login = null;
         } else if (std.mem.eql(u8, argument, "--long-login")) {
             logins.stored[logins.count] = .{ .provider = &long_provider, .method = .api_key, .detail = "no expiry" };
             logins.count += 1;
@@ -379,3 +383,35 @@ const Logins = struct {
 };
 
 const long_provider: [300]u8 = @splat('x');
+
+/// A scripted `tui.LoginHost`: `fixture` takes an API key, which goes to `marker` so a test can
+/// check the bytes arrived; `locked` cannot be stored.
+const LoginFixture = struct {
+    marker: ?[]const u8,
+    message: [300]u8 = undefined,
+
+    fn interface(self: *LoginFixture) tui.LoginHost {
+        return .{ .context = self, .providers_fn = providers, .plan_fn = plan, .put_key_fn = putKey };
+    }
+
+    fn providers(_: *anyopaque, operation: foo.io.Context) foo.io.Error![]const u8 {
+        try operation.check();
+        return "PROVIDER  LOGIN\nfixture   api-key\nlocked    api-key";
+    }
+
+    fn plan(raw: *anyopaque, operation: foo.io.Context, provider: []const u8) foo.io.Error!tui.LoginPlan {
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (std.mem.eql(u8, provider, "fixture") or std.mem.eql(u8, provider, "locked")) return .api_key;
+        return .{ .failed = std.fmt.bufPrint(&self.message, "unknown provider {s}. Run /login to list providers", .{provider}) catch "unknown provider" };
+    }
+
+    fn putKey(raw: *anyopaque, operation: foo.io.Context, provider: []const u8, key: []const u8) foo.io.Error!?[]const u8 {
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (std.mem.eql(u8, provider, "locked")) return "cannot use authentication store in /fixture: UnsafeStore";
+        const path = self.marker orelse return null;
+        std.Io.Dir.cwd().writeFile(operation.io, .{ .sub_path = path, .data = key }) catch return error.IoFailure;
+        return null;
+    }
+};
