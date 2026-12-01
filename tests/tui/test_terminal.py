@@ -679,6 +679,56 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("login is unavailable", start=start)
         self.quit(peer)
 
+    def test_tui_login_oauth_shows_the_url_waits_and_succeeds(self):
+        directory = tempfile.TemporaryDirectory(prefix="foo-tui-oauth-")
+        self.addCleanup(directory.cleanup)
+        release = Path(directory.name) / "release"
+        peer = self.peer(self.tui_binary, environment={"FOO_TUI_TEST_LOGIN_RELEASE": str(release)})
+        peer.expect("Ready")
+        start = self.submit(peer, "/login oauth")
+        peer.expect("Open this URL to log in:", start=start)
+        peer.expect("https://fixture.invalid/authorize?state=1", start=start)
+        peer.expect("waiting for login  fixture/fixture", start=start)
+        start = self.submit(peer, "hello")
+        peer.expect("busy  fixture/fixture", start=start)
+        peer.expect("> hello", start=start)
+        peer.send(b"\x7f" * len("hello"))
+        peer.expect_visible("waiting for login")
+        start = self.submit(peer, "/logout fixture")
+        peer.expect("busy  fixture/fixture", start=start)
+        peer.send(b"\x7f" * len("/logout fixture"))
+        peer.expect_visible("waiting for login")
+        start = self.submit(peer, "/config")
+        peer.expect('"provider": "fixture"', start=start)
+        self.assertNotIn(b"logged in to oauth", peer.capture())
+        release.touch()
+        peer.expect("logged in to oauth", start=start)
+        start = self.submit(peer, "history")
+        peer.expect("history: 0 previous prompts", start=start)
+        self.quit(peer)
+
+    def test_tui_login_oauth_cancel_failure_and_teardown(self):
+        # The release file is never created, so only a cancel or teardown ends the flow.
+        directory = tempfile.TemporaryDirectory(prefix="foo-tui-oauth-")
+        self.addCleanup(directory.cleanup)
+        never = Path(directory.name) / "never"
+        peer = self.peer(self.tui_binary, environment={"FOO_TUI_TEST_LOGIN_RELEASE": str(never)})
+        peer.expect("Ready")
+        start = self.submit(peer, "/login oauth")
+        peer.expect("waiting for login", start=start)
+        start = peer.mark()
+        peer.send(b"\x03")
+        peer.expect("login cancelled", start=start)
+        start = self.submit(peer, "after")
+        peer.expect("answer: after", start=start)
+        self.assertNotIn(b"logged in to oauth", peer.capture())
+        start = self.submit(peer, "/login denied")
+        peer.expect("Open https://fixture.invalid/device and enter code ABCD-1234", start=start)
+        peer.expect("login for denied was not completed", start=start)
+        start = self.submit(peer, "/login oauth")
+        peer.expect("waiting for login", start=start)
+        self.quit(peer)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

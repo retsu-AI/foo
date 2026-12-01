@@ -13,7 +13,10 @@ pub fn main(init: std.process.Init) !void {
     var models: Models = .{ .allocator = init.gpa };
     defer models.deinit();
     var logins: Logins = .{};
-    var login: LoginFixture = .{ .marker = init.environ_map.get("FOO_TUI_TEST_KEY_FILE") };
+    var login: LoginFixture = .{
+        .marker = init.environ_map.get("FOO_TUI_TEST_KEY_FILE"),
+        .release = init.environ_map.get("FOO_TUI_TEST_LOGIN_RELEASE"),
+    };
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -385,13 +388,16 @@ const Logins = struct {
 const long_provider: [300]u8 = @splat('x');
 
 /// A scripted `tui.LoginHost`: `fixture` takes an API key, which goes to `marker` so a test can
-/// check the bytes arrived; `locked` cannot be stored.
+/// check the bytes arrived; `locked` cannot be stored. `oauth` shows a URL, then logs in once the
+/// `release` file exists (or after a short timer without one) unless cancelled first; `denied`
+/// shows a device code and fails.
 const LoginFixture = struct {
     marker: ?[]const u8,
+    release: ?[]const u8,
     message: [300]u8 = undefined,
 
     fn interface(self: *LoginFixture) tui.LoginHost {
-        return .{ .context = self, .providers_fn = providers, .plan_fn = plan, .put_key_fn = putKey };
+        return .{ .context = self, .providers_fn = providers, .plan_fn = plan, .put_key_fn = putKey, .oauth_fn = oauth };
     }
 
     fn providers(_: *anyopaque, operation: foo.io.Context) foo.io.Error![]const u8 {
@@ -403,6 +409,7 @@ const LoginFixture = struct {
         const self: *LoginFixture = @ptrCast(@alignCast(raw));
         try operation.check();
         if (std.mem.eql(u8, provider, "fixture") or std.mem.eql(u8, provider, "locked")) return .api_key;
+        if (std.mem.eql(u8, provider, "oauth") or std.mem.eql(u8, provider, "denied")) return .oauth;
         return .{ .failed = std.fmt.bufPrint(&self.message, "unknown provider {s}. Run /login to list providers", .{provider}) catch "unknown provider" };
     }
 
@@ -413,5 +420,22 @@ const LoginFixture = struct {
         const path = self.marker orelse return null;
         std.Io.Dir.cwd().writeFile(operation.io, .{ .sub_path = path, .data = key }) catch return error.IoFailure;
         return null;
+    }
+
+    fn oauth(raw: *anyopaque, a: std.mem.Allocator, operation: foo.io.Context, provider: []const u8, notices: tui.LoginNotices) foo.io.Error!?[]const u8 {
+        if (std.mem.eql(u8, provider, "denied")) {
+            try notices.show(operation, "Open https://fixture.invalid/device and enter code ABCD-1234");
+            return try std.fmt.allocPrint(a, "login for {s} was not completed", .{provider});
+        }
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try notices.show(operation, "Open this URL to log in:\n  https://fixture.invalid/authorize?state=1");
+        const path = self.release orelse {
+            try sleep(operation, 300);
+            return null;
+        };
+        while (true) {
+            try sleep(operation, 20);
+            if (std.Io.Dir.cwd().access(operation.io, path, .{})) |_| return null else |_| {}
+        }
     }
 };

@@ -843,7 +843,7 @@ pub const LoginView = struct {
     }
 
     pub fn interface(self: *LoginView) tui.LoginHost {
-        return .{ .context = self, .providers_fn = providerList, .plan_fn = plan, .put_key_fn = putKey };
+        return .{ .context = self, .providers_fn = providerList, .plan_fn = plan, .put_key_fn = putKey, .oauth_fn = runOAuth };
     }
 
     fn providerList(raw: *anyopaque, operation: io.Context) io.Error![]const u8 {
@@ -863,7 +863,7 @@ pub const LoginView = struct {
         if (!cli.login.isBuiltin(provider)) return .{ .failed = try cli.login.unknownProvider(a, provider, "Run /login to list providers") };
         return switch (try cli.login.plan(a, provider, .auto, auth.findFlow(self.app.authentication.registry, provider), true)) {
             .api_key => .api_key,
-            .oauth => .{ .failed = try std.fmt.allocPrint(a, "{s} logs in through a browser. Run foo auth login {s}", .{ provider, provider }) },
+            .oauth => .oauth,
             .refuse => |message| .{ .failed = message },
         };
     }
@@ -879,4 +879,47 @@ pub const LoginView = struct {
         };
         return null;
     }
+
+    /// Runs on the TUI's login task, so it touches only `app.authentication`, which it reads,
+    /// and an HTTP client of its own.
+    fn runOAuth(raw: *anyopaque, a: alloc, operation: io.Context, provider: []const u8, notices: tui.LoginNotices) io.Error!?[]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        const resolver = &self.app.authentication;
+        const store = resolver.store orelse return AuthView.no_store;
+        const flow_login = switch (try cli.login.plan(a, provider, .auto, auth.findFlow(resolver.registry, provider), true)) {
+            .oauth => |f| f,
+            .api_key => return "this provider takes an API key",
+            .refuse => |message| return message,
+        };
+        var client = try self.app.httpClient(operation);
+        defer client.deinit();
+        var prompt: OAuthPrompt = .{ .notices = notices };
+        const token = flow_login(.{
+            .a = a,
+            .operation = operation,
+            .http = client.interface(),
+            .prompt = .{ .context = &prompt, .show_fn = OAuthPrompt.show },
+        }) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.Authentication => try std.fmt.allocPrint(a, "login for {s} was not completed", .{provider}),
+            error.DeadlineExceeded => try std.fmt.allocPrint(a, "login for {s} timed out", .{provider}),
+            else => |e| (try cli.authFailureMessage(a, store, e)).message,
+        };
+        store.put(a, operation, provider, .{ .oauth = token }) catch |err| return (try cli.authFailureMessage(a, store, err)).message;
+        return null;
+    }
+
+    const OAuthPrompt = struct {
+        notices: tui.LoginNotices,
+
+        fn show(raw: *anyopaque, operation: io.Context, notice: auth.Notice) auth.Error!void {
+            const self: *OAuthPrompt = @ptrCast(@alignCast(raw));
+            var buffer: [4096]u8 = undefined;
+            const bytes = switch (notice) {
+                .url => |url| std.fmt.bufPrint(&buffer, "Open this URL to log in:\n  {s}", .{url}),
+                .device_code => |device| std.fmt.bufPrint(&buffer, "Open {s} and enter code {s}", .{ device.uri, device.code }),
+            } catch return error.LimitExceeded;
+            try self.notices.show(operation, bytes);
+        }
+    };
 };

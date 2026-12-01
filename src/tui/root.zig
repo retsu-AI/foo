@@ -61,7 +61,8 @@ pub const Config = struct {
 };
 
 /// How `/login PROVIDER` logs in, or the status row sentence when it cannot.
-pub const LoginPlan = union(enum) { api_key, failed: []const u8 };
+pub const LoginPlan = union(enum) { api_key, oauth, failed: []const u8 };
+pub const LoginNotices = runtime.Notices;
 
 /// The host side of `/login`. Returned slices stay valid until the next call on the same context.
 pub const LoginHost = struct {
@@ -71,6 +72,10 @@ pub const LoginHost = struct {
     plan_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!LoginPlan,
     /// Stores `key` for the provider. Null when stored, else the sentence.
     put_key_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
+    /// Runs the provider's OAuth flow and stores the token, off the render loop. It shows each URL
+    /// or device code through the notices and returns when stored (null), failed (the sentence),
+    /// or cancelled. The allocator is thread-safe.
+    oauth_fn: *const fn (*anyopaque, std.mem.Allocator, foo.io.Context, []const u8, LoginNotices) foo.io.Error!?[]const u8,
 };
 
 pub const Options = struct {
@@ -307,6 +312,8 @@ const Ui = struct {
     cursor: usize = 0,
     preview: std.ArrayList(u8) = .empty,
     active: ?*runtime.Run = null,
+    /// An OAuth `/login` in progress. Prompts and refused commands are busy meanwhile.
+    login: ?*runtime.Login = null,
     last: ?foo.events.Outcome = null,
     history_incomplete: bool = false,
     next_run: ?u64,
@@ -350,6 +357,16 @@ const Ui = struct {
         self.active = null;
     }
 
+    fn closeLogin(self: *Ui) void {
+        const login = self.login orelse return;
+        login.end(self.allocator, self.operation.io);
+        self.login = null;
+    }
+
+    fn busy(self: *const Ui) bool {
+        return self.active != null or self.login != null;
+    }
+
     fn warn(self: *Ui, message: []const u8) void {
         self.notice = .{ .text = message };
     }
@@ -360,7 +377,7 @@ const Ui = struct {
             const entry = spec(parsed.command);
             if (!entry.accepts(parsed.rest))
                 return self.warn(std.fmt.bufPrint(&self.reason, "usage: {s}", .{entry.usage}) catch entry.usage);
-            if (entry.busy == .refuse and self.active != null) return self.warn("busy");
+            if (entry.busy == .refuse and self.busy()) return self.warn("busy");
             switch (parsed.command) {
                 .model => return self.runModelCommand(parsed.rest),
                 .logout => return self.runLogoutCommand(parsed.rest),
@@ -373,6 +390,7 @@ const Ui = struct {
             return;
         }
         if (self.active != null) return;
+        if (self.login != null) return self.warn("busy");
         if (self.history_incomplete) {
             self.warn("Conversation interrupted");
             return;
@@ -409,6 +427,7 @@ const Ui = struct {
                 if (key == bindings.quit) self.quit = true;
                 if (key == bindings.cancel) {
                     if (self.active) |active| active.cancellation.request();
+                    if (self.login) |login| login.cancellation.request();
                 }
             },
             .literal => |bytes| try self.insert(bytes),
@@ -520,6 +539,7 @@ const Ui = struct {
                 secret.prompt_len = (std.fmt.bufPrint(&secret.prompt, "API key for {s}: Enter saves, Esc cancels", .{name}) catch unreachable).len;
                 self.secret = secret;
             },
+            .oauth => self.login = try runtime.Login.start(self.allocator, self.operation, .{ .context = host.context, .run_fn = host.oauth_fn }, name),
         }
     }
 
@@ -801,6 +821,35 @@ const Ui = struct {
         }
     }
 
+    /// Shows the flow's URLs and device codes as host text and reports how it ended.
+    fn receiveLogin(self: *Ui) foo.io.Error!void {
+        const login = self.login orelse return;
+        const done = login.done.load(.acquire);
+        while (true) {
+            var notice: []const u8 = undefined;
+            const count = login.queue.getUncancelable(self.operation.io, (&notice)[0..1], 0) catch unreachable;
+            if (count == 0) break;
+            defer std.heap.smp_allocator.free(notice);
+            try self.hostText(notice);
+            self.dirty = true;
+        }
+        if (!done) return;
+        switch (login.result) {
+            .stored => {
+                const label = std.fmt.bufPrint(&self.reason, "logged in to {s}", .{login.name()}) catch &self.reason;
+                self.notice = .{ .text = label, .failed = false };
+            },
+            .cancelled => self.notice = .{ .text = "login cancelled", .failed = false },
+            .failed => {
+                const message = login.sentence();
+                @memcpy(self.reason[0..message.len], message);
+                self.warn(self.reason[0..message.len]);
+            },
+        }
+        self.dirty = true;
+        self.closeLogin();
+    }
+
     fn project(self: *Ui, stored: runtime.Stored) !void {
         if (stored.result) |result| {
             try self.log.result(result);
@@ -834,6 +883,7 @@ const Ui = struct {
         if (self.picker) |picker| return .{ .label = view.picker_text.get(picker.items).hint };
         if (self.completing().len != 0) return .{ .label = "Tab completes, Enter runs, Esc dismisses" };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
+        if (self.login) |login| return .{ .label = if (login.cancellation.requested.load(.acquire)) "Cancelling login" else "waiting for login" };
         const outcome = self.last orelse return .{ .label = "Ready" };
         if (outcome.uncertain_effects) return .{ .label = "Interrupted (uncertain tool effects)", .failed = true };
         if (outcome.detail) |detail| {
@@ -1000,6 +1050,7 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
     defer ui.closeRun();
     defer ui.closePicker();
     defer ui.closeSecret();
+    defer ui.closeLogin();
     ui.setSelected(options.selected);
     for (options.input.messages) |message| {
         try ui.history.budget.take(runtime.messageBytes(message));
@@ -1038,6 +1089,7 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
             next_size = now +| 30;
         }
         try ui.receive();
+        try ui.receiveLogin();
         switch (writer.status.load(.acquire)) {
             .failed => return error.IoFailure,
             .pending => {},
