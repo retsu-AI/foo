@@ -1070,3 +1070,59 @@ test "with nothing selected the first ready built-in in registry order is used" 
     try std.testing.expectError(error.InvalidConfiguration, call.resolve(allocator, .{ .cwd = invocation_cwd }));
     try same("model", call.diagnostic.?.path);
 }
+
+test "thinking resolves from the root, a model entry, or --thinking and is shown with its source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var call: Request = .{};
+    const providers =
+        \\{"providers":{"demo":{"family":"openai_responses","base_url":"https://fixture.invalid/v1","models":{"plain":{},"deep":{"thinking":"xhigh"}}}},
+        \\ "model":"demo/plain","thinking":"low"}
+    ;
+    const layers = [_]config.Layer{.{ .source = .file, .location = "user.json", .data = .{ .json = providers } }};
+    const root_level = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers });
+    try equal(foo.config.Reasoning.low, root_level.runtime.model.reasoning.?);
+    const root_source = try sourceOf(root_level, "model.reasoning");
+    try same("user.json", root_source.location.?);
+    try same("thinking", root_source.input_key.?);
+    try expect(has(try config.effectiveJson(allocator, root_level), "\"reasoning\": \"low\""));
+
+    const entry = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .selection = "demo/deep" } });
+    try equal(foo.config.Reasoning.xhigh, entry.runtime.model.reasoning.?);
+    try same("providers.demo.models.deep.thinking", (try sourceOf(entry, "model.reasoning")).input_key.?);
+
+    const flagged = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .selection = "demo/deep", .thinking = .none } });
+    try equal(foo.config.Reasoning.none, flagged.runtime.model.reasoning.?);
+    const flag_source = try sourceOf(flagged, "model.reasoning");
+    try equal(foo.config.Source.command_line, flag_source.source);
+    try same("--thinking", flag_source.location.?);
+
+    const unset = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &.{.{ .source = .file, .data = .{ .json = minimal_model } }} });
+    try equal(@as(?foo.config.Reasoning, null), unset.runtime.model.reasoning);
+    try equal(foo.config.Source.defaults, (try sourceOf(unset, "model.reasoning")).source);
+}
+
+test "thinking rejects unknown levels and levels the selected family does not take" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var call: Request = .{};
+    try std.testing.expectError(error.InvalidConfiguration, call.resolve(allocator, .{
+        .cwd = invocation_cwd,
+        .layers = &.{.{ .source = .file, .data = .{ .json = "{\"thinking\":\"huge\"}" } }},
+        .model_optional = true,
+    }));
+    try same("thinking", call.diagnostic.?.path);
+
+    const anthropic =
+        \\{"providers":{"demo":{"family":"anthropic_messages","base_url":"https://fixture.invalid/v1","models":{"m":{}}}},"model":"demo/m"}
+    ;
+    const layers = [_]config.Layer{.{ .source = .file, .data = .{ .json = anthropic } }};
+    try std.testing.expectError(error.InvalidConfiguration, call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .minimal } }));
+    try same("thinking", call.diagnostic.?.path);
+    try equal(foo.config.Source.command_line, call.diagnostic.?.source);
+    try same("anthropic_messages does not take thinking level minimal; use one of none, low, medium, high, max", call.diagnostic.?.message.?);
+    const max = try call.resolve(allocator, .{ .cwd = invocation_cwd, .layers = &layers, .model_patch = .{ .thinking = .max } });
+    try equal(foo.config.Reasoning.max, max.runtime.model.reasoning.?);
+}

@@ -116,6 +116,7 @@ pub const help =
     \\  --provider ID          Select a provider's default model.
     \\  --model [PROVIDER/]ID  Select a model. Without PROVIDER, keep the selected provider.
     \\  --family FAMILY        Set openai_responses, openai_chat, or anthropic_messages.
+    \\  --thinking LEVEL       Set none, minimal, low, medium, high, max, or xhigh.
     \\  --endpoint URL         Override the complete POST URL of the selected model.
     \\  --credential-env NAME  Read the provider credential from a named environment variable.
     \\  --cwd PATH             Override the configured working directory.

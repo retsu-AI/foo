@@ -258,6 +258,14 @@ class Cli(unittest.TestCase):
                      "--credential-env", CREDENTIAL)["model"]
         self.assertEqual(model["endpoint"], "https://override.invalid/custom")
         self.assertEqual(model["credential"], {"environment": CREDENTIAL})
+        model = show("--provider", "gateway", "--thinking", "high")["model"]
+        self.assertEqual(model["reasoning"], "high")
+        refused = self.run_cli("config", "show", *self.options(), "--provider", "gateway",
+                               "--family", "anthropic_messages", "--thinking", "xhigh")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn(b"anthropic_messages does not take thinking level xhigh; use one of none, low, medium, high, max",
+                      refused.stderr)
+        self.assertEqual(self.run_cli("config", "show", *self.options(), "--thinking", "huge").returncode, 2)
 
     def test_legacy_model_object_has_migration_message(self):
         self.profile.write_text('{"model":{"id":"fixture"}}', encoding="utf-8")

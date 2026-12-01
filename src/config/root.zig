@@ -35,6 +35,8 @@ pub const ModelPatch = struct {
     endpoint: ?[]const u8 = null,
     family: ?cfg.Family = null,
     credential_env: ?[]const u8 = null,
+    /// `--thinking`, which overrides the configured `thinking` for the selected model.
+    thinking: ?cfg.Reasoning = null,
 };
 /// Lets the resolver ask whether a provider has a credential without importing auth. It is
 /// consulted only when nothing selects a model. An error ends resolution; the caller reports it.
@@ -267,6 +269,7 @@ const ModelObject = struct {
                 .options_json = model.options_json,
                 .max_output_tokens = model.max_output_tokens,
                 .endpoint = model.endpoint,
+                .thinking = model.reasoning,
             });
         }
         try json.endObject();

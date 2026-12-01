@@ -57,6 +57,7 @@ const Flag = enum {
     @"--endpoint",
     @"--provider",
     @"--family",
+    @"--thinking",
     @"--credential-env",
     @"--cwd",
     @"--prompt",
@@ -151,6 +152,10 @@ pub fn parseWithDiscovery(
             .@"--provider" => input.model_patch.provider = try value(argv, &offset, config.max_config_bytes),
             .@"--family" => input.model_patch.family = std.meta.stringToEnum(
                 foo.config.Family,
+                try value(argv, &offset, config.max_config_bytes),
+            ) orelse return error.InvalidArguments,
+            .@"--thinking" => input.model_patch.thinking = std.meta.stringToEnum(
+                foo.config.Reasoning,
                 try value(argv, &offset, config.max_config_bytes),
             ) orelse return error.InvalidArguments,
             .@"--credential-env" => input.model_patch.credential_env = try value(argv, &offset, config.max_config_bytes),
