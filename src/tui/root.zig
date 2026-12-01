@@ -35,6 +35,31 @@ pub const Models = struct {
     favorite_fn: *const fn (*anyopaque, foo.io.Context, []const u8, []const u8) foo.io.Error!?[]const u8,
 };
 
+pub const Login = view.Login;
+
+/// The stored logins `/logout` offers, or the status row sentence when the store is unusable.
+pub const Logins = union(enum) {
+    logins: []const Login,
+    failed: []const u8,
+};
+
+pub const Logout = union(enum) { removed, failed: []const u8 };
+
+/// The host side of `/logout`. Returned slices stay valid until the next call on the same context.
+pub const Auth = struct {
+    context: *anyopaque,
+    /// Stored logins only: foo cannot remove a credential that comes from an environment variable.
+    list_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error!Logins,
+    logout_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!Logout,
+};
+
+/// The host side of `/config`.
+pub const Config = struct {
+    context: *anyopaque,
+    /// The effective configuration with secrets redacted.
+    json_fn: *const fn (*anyopaque, foo.io.Context) foo.io.Error![]const u8,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -46,11 +71,64 @@ pub const Options = struct {
     /// `provider/id` behind `input.settings.model`, shown in the status row.
     selected: []const u8 = "",
     models: ?Models = null,
+    config: ?Config = null,
+    auth: ?Auth = null,
 };
 
-const model_command = "/model";
-const model_usage = "usage: /model [PROVIDER/MODEL]";
 const selected_capacity = 256;
+
+const Command = enum { model, quit, hotkeys, config, logout };
+
+const Spec = struct {
+    command: Command,
+    /// The name, then its aliases.
+    names: []const []const u8,
+    /// The name and its argument, as the usage notice and `/hotkeys` show it.
+    usage: []const u8,
+    summary: []const u8,
+    busy: enum { allow, refuse },
+    argument: enum { none, one_token },
+
+    fn accepts(self: Spec, rest: []const u8) bool {
+        return switch (self.argument) {
+            .none => rest.len == 0,
+            .one_token => std.mem.indexOfAny(u8, rest, " \t\r\n") == null,
+        };
+    }
+};
+
+const commands = [_]Spec{
+    .{ .command = .model, .names = &.{"/model"}, .usage = "/model [PROVIDER/MODEL]", .summary = "switch models, or pick one", .busy = .refuse, .argument = .one_token },
+    .{ .command = .quit, .names = &.{ "/quit", "/exit" }, .usage = "/quit", .summary = "leave foo", .busy = .allow, .argument = .none },
+    .{ .command = .hotkeys, .names = &.{"/hotkeys"}, .usage = "/hotkeys", .summary = "list keys and commands", .busy = .allow, .argument = .none },
+    .{ .command = .config, .names = &.{"/config"}, .usage = "/config", .summary = "show the effective configuration, secrets redacted", .busy = .allow, .argument = .none },
+    .{ .command = .logout, .names = &.{"/logout"}, .usage = "/logout [PROVIDER]", .summary = "remove a stored login, or pick one", .busy = .refuse, .argument = .one_token },
+};
+
+comptime {
+    for (std.enums.values(Command)) |command| _ = spec(command);
+}
+
+fn spec(command: Command) Spec {
+    for (commands) |entry| {
+        if (entry.command == command) return entry;
+    }
+    unreachable;
+}
+
+const Parsed = struct { command: Command, rest: []const u8 };
+
+/// A line whose first token is a registered name. Anything else is a prompt.
+fn parseCommand(line: []const u8) ?Parsed {
+    const whitespace = " \t\r\n";
+    const trimmed = std.mem.trim(u8, line, whitespace);
+    const end = std.mem.indexOfAny(u8, trimmed, whitespace) orelse trimmed.len;
+    for (commands) |entry| for (entry.names) |name| {
+        if (std.mem.eql(u8, trimmed[0..end], name))
+            return .{ .command = entry.command, .rest = std.mem.trimStart(u8, trimmed[end..], whitespace) };
+    };
+    return null;
+}
 
 /// Borrows the supplied session, settings, history and services through teardown.
 /// Uses input.run as the first run ID. Initial messages are the committed history.
@@ -124,8 +202,9 @@ const History = struct {
 };
 
 const Picker = struct {
-    all: []const Choice,
-    rows: std.ArrayList(Choice) = .empty,
+    items: view.Items,
+    /// Indexes into `items` that pass the filter.
+    rows: std.ArrayList(usize) = .empty,
     filter: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     scroll: usize = 0,
@@ -137,27 +216,31 @@ const Picker = struct {
 
     fn refilter(self: *Picker, a: std.mem.Allocator) !void {
         self.rows.clearRetainingCapacity();
-        for (self.all) |choice| {
-            if (matches(choice, self.filter.items)) try self.rows.append(a, choice);
+        switch (self.items) {
+            inline else => |all| for (all, 0..) |item, index| {
+                if (matches(item, self.filter.items)) try self.rows.append(a, index);
+            },
         }
         self.cursor = @min(self.cursor, self.rows.items.len -| 1);
     }
 
-    fn matches(choice: Choice, filter: []const u8) bool {
+    fn matches(item: anytype, filter: []const u8) bool {
         if (filter.len == 0) return true;
-        if (std.ascii.findIgnoreCase(choice.name, filter) != null) return true;
+        if (@TypeOf(item) == view.Login) return std.ascii.findIgnoreCase(item.provider, filter) != null;
+        if (std.ascii.findIgnoreCase(item.name, filter) != null) return true;
         var qualified: [512]u8 = undefined;
-        const label = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return false;
+        const label = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ item.provider, item.id }) catch return false;
         return std.ascii.findIgnoreCase(label, filter) != null;
     }
 
-    fn highlighted(self: *const Picker) ?Choice {
+    fn highlighted(self: *const Picker) ?usize {
         return if (self.cursor < self.rows.items.len) self.rows.items[self.cursor] else null;
     }
 
-    /// Keeps the cursor on `provider/id` after the rows change, or at the top.
+    /// Keeps the cursor on the model `provider/id` after the rows change, or at the top.
     fn seek(self: *Picker, provider: []const u8, id: []const u8) void {
-        for (self.rows.items, 0..) |choice, index| {
+        for (self.rows.items, 0..) |item, index| {
+            const choice = self.items.model[item];
             if (std.mem.eql(u8, choice.provider, provider) and std.mem.eql(u8, choice.id, id)) {
                 self.cursor = index;
                 return;
@@ -203,14 +286,21 @@ const Ui = struct {
 
     fn submit(self: *Ui) foo.io.Error!void {
         if (self.editor.items.len == 0) return;
-        if (modelCommand(self.editor.items)) |command| switch (command) {
-            .open => return self.runModelCommand(""),
-            .select => |argument| return self.runModelCommand(argument),
-            .usage => {
-                self.warn(model_usage);
-                return;
-            },
-        };
+        if (parseCommand(self.editor.items)) |parsed| {
+            const entry = spec(parsed.command);
+            if (!entry.accepts(parsed.rest))
+                return self.warn(std.fmt.bufPrint(&self.reason, "usage: {s}", .{entry.usage}) catch entry.usage);
+            if (entry.busy == .refuse and self.active != null) return self.warn("busy");
+            switch (parsed.command) {
+                .model => return self.runModelCommand(parsed.rest),
+                .logout => return self.runLogoutCommand(parsed.rest),
+                .quit => self.quit = true,
+                .hotkeys => try self.hotkeys(),
+                .config => try self.showConfig(),
+            }
+            self.clearEditor();
+            return;
+        }
         if (self.active != null) return;
         if (self.history_incomplete) {
             self.warn("Conversation interrupted");
@@ -254,12 +344,60 @@ const Ui = struct {
         }
     }
 
+    fn clearEditor(self: *Ui) void {
+        self.editor.clearRetainingCapacity();
+        self.cursor = 0;
+    }
+
+    /// Text for the transcript pane only. History, the journal, and the model never see it.
+    fn hostText(self: *Ui, bytes: []const u8) foo.io.Error!void {
+        try self.log.add(.host, "", bytes);
+        self.frame.scroll = 0;
+    }
+
+    fn hotkeys(self: *Ui) foo.io.Error!void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        writeHotkeys(&out.writer, self.options.settings.keys) catch return error.OutOfMemory;
+        try self.hostText(out.written());
+    }
+
+    fn showConfig(self: *Ui) foo.io.Error!void {
+        const host = self.options.config orelse return self.warn("configuration is unavailable");
+        try self.hostText(try host.json_fn(host.context, self.operation));
+    }
+
+    /// `/logout` with no argument opens the picker on the stored logins; with one it logs out.
+    fn runLogoutCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        const host = self.options.auth orelse return self.warn("logout is unavailable");
+        var provider: [selected_capacity]u8 = undefined;
+        if (argument.len > provider.len) return self.warn("provider name is too long");
+        @memcpy(provider[0..argument.len], argument);
+        self.clearEditor();
+        if (argument.len != 0) return self.logout(host, provider[0..argument.len]);
+        switch (try host.list_fn(host.context, self.operation)) {
+            .failed => |message| self.warn(message),
+            .logins => |all| {
+                var picker: Picker = .{ .items = .{ .logout = all } };
+                errdefer picker.deinit(self.allocator);
+                try picker.refilter(self.allocator);
+                self.picker = picker;
+            },
+        }
+    }
+
+    fn logout(self: *Ui, host: Auth, provider: []const u8) foo.io.Error!void {
+        switch (try host.logout_fn(host.context, self.operation, provider)) {
+            .failed => |message| self.warn(message),
+            .removed => {
+                const label = std.fmt.bufPrint(&self.reason, "logged out of {s}", .{provider}) catch &self.reason;
+                self.notice = .{ .text = label, .failed = false };
+            },
+        }
+    }
+
     /// `/model` with no argument opens the picker; with one it switches directly.
     fn runModelCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
-        if (self.active != null) {
-            self.warn("busy");
-            return;
-        }
         const models = self.options.models orelse {
             self.warn("model switching is unavailable");
             return;
@@ -271,11 +409,10 @@ const Ui = struct {
             return;
         }
         @memcpy(selection[0..argument.len], argument);
-        self.editor.clearRetainingCapacity();
-        self.cursor = 0;
+        self.clearEditor();
         if (argument.len != 0) return self.switchModel(models, selection[0..argument.len]);
         const all = try models.list_fn(models.context, self.operation);
-        var picker: Picker = .{ .all = all };
+        var picker: Picker = .{ .items = .{ .model = all } };
         errdefer picker.deinit(self.allocator);
         try picker.refilter(self.allocator);
         picker.seek(self.selectedProvider(), self.selectedId());
@@ -329,11 +466,23 @@ const Ui = struct {
                 if (key == bindings.quit) {
                     self.quit = true;
                 } else if (key == bindings.submit) {
-                    const choice = picker.highlighted() orelse return;
-                    var qualified: [512]u8 = undefined;
-                    const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ choice.provider, choice.id }) catch return;
-                    self.closePicker();
-                    try self.switchModel(self.options.models.?, selection);
+                    const item = picker.highlighted() orelse return;
+                    switch (picker.items) {
+                        .model => |all| {
+                            var qualified: [512]u8 = undefined;
+                            const selection = std.fmt.bufPrint(&qualified, "{s}/{s}", .{ all[item].provider, all[item].id }) catch return;
+                            self.closePicker();
+                            try self.switchModel(self.options.models.?, selection);
+                        },
+                        .logout => |all| {
+                            var provider: [selected_capacity]u8 = undefined;
+                            if (all[item].provider.len > provider.len) return self.warn("provider name is too long");
+                            const copy = provider[0..all[item].provider.len];
+                            @memcpy(copy, all[item].provider);
+                            self.closePicker();
+                            try self.logout(self.options.auth.?, copy);
+                        },
+                    }
                 } else if (key == .escape or key == bindings.cancel) {
                     self.closePicker();
                 }
@@ -361,7 +510,8 @@ const Ui = struct {
                 .left, .right, .delete => {},
             },
             .favorite => {
-                const choice = picker.highlighted() orelse return;
+                if (picker.items != .model) return;
+                const choice = picker.items.model[picker.highlighted() orelse return];
                 const models = self.options.models.?;
                 if (try models.favorite_fn(models.context, self.operation, choice.provider, choice.id)) |message| {
                     self.warn(message);
@@ -374,7 +524,7 @@ const Ui = struct {
                 const id_copy = id[0..@min(id.len, choice.id.len)];
                 @memcpy(provider_copy, choice.provider[0..provider_copy.len]);
                 @memcpy(id_copy, choice.id[0..id_copy.len]);
-                picker.all = try models.list_fn(models.context, self.operation);
+                picker.items = .{ .model = try models.list_fn(models.context, self.operation) };
                 try picker.refilter(self.allocator);
                 picker.seek(provider_copy, id_copy);
             },
@@ -488,7 +638,7 @@ const Ui = struct {
 
     fn state(self: *Ui) Status {
         if (self.notice) |notice| return .{ .label = notice.text, .failed = notice.failed };
-        if (self.picker != null) return .{ .label = "Pick a model: type to filter, Enter selects, Ctrl+F favorites, Esc closes" };
+        if (self.picker) |picker| return .{ .label = view.picker_text.get(picker.items).hint };
         if (self.active) |active| return .{ .label = if (active.cancellation.requested.load(.acquire)) "Cancelling" else "Running" };
         const outcome = self.last orelse return .{ .label = "Ready" };
         if (outcome.uncertain_effects) return .{ .label = "Interrupted (uncertain tool effects)", .failed = true };
@@ -509,30 +659,88 @@ const Ui = struct {
     }
 };
 
-const ModelCommand = union(enum) { open, select: []const u8, usage };
-
-/// A `/model` line: bare opens the picker, one token switches, more is a usage notice. Anything
-/// else is a prompt.
-fn modelCommand(line: []const u8) ?ModelCommand {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, model_command)) return null;
-    const rest = trimmed[model_command.len..];
-    if (rest.len != 0 and rest[0] != ' ' and rest[0] != '\t') return null;
-    var tokens = std.mem.tokenizeAny(u8, rest, " \t\r\n");
-    const first = tokens.next() orelse return .open;
-    if (tokens.next() != null) return .usage;
-    return .{ .select = first };
+/// The `/hotkeys` text: the configured keys, the fixed ones, then the registry.
+fn writeHotkeys(writer: *std.Io.Writer, bindings: @FieldType(config.Tui, "keys")) std.Io.Writer.Error!void {
+    const keys_shown = [_][2][]const u8{
+        .{ @tagName(bindings.submit), "submit the prompt" },
+        .{ @tagName(bindings.newline), "insert a newline" },
+        .{ @tagName(bindings.cancel), "cancel the run" },
+        .{ @tagName(bindings.quit), "quit" },
+        .{ "page up, page down", "scroll the transcript" },
+        .{ "arrows, home, end", "move in the editor or the picker" },
+        .{ "ctrl+f", "toggle a favorite in the model picker" },
+        .{ "escape", "close the picker" },
+    };
+    var labels: [commands.len][64]u8 = undefined;
+    var names: [commands.len][]const u8 = undefined;
+    var width: usize = 0;
+    for (keys_shown) |row| width = @max(width, row[0].len);
+    for (commands, 0..) |entry, index| {
+        var label: std.Io.Writer = .fixed(&labels[index]);
+        try label.writeAll(entry.usage);
+        for (entry.names[1..]) |alias| try label.print(", {s}", .{alias});
+        names[index] = label.buffered();
+        width = @max(width, names[index].len);
+    }
+    try writer.writeAll("Keys");
+    for (keys_shown) |row| {
+        try writer.print("\n  {s}", .{row[0]});
+        try writer.splatByteAll(' ', width + 2 - row[0].len);
+        try writer.writeAll(row[1]);
+    }
+    try writer.writeAll("\nCommands");
+    for (commands, names) |entry, name| {
+        try writer.print("\n  {s}", .{name});
+        try writer.splatByteAll(' ', width + 2 - name.len);
+        try writer.writeAll(entry.summary);
+    }
 }
 
-test "a /model line is bare, one token, or a usage error" {
-    try std.testing.expectEqual(ModelCommand.open, modelCommand("/model").?);
-    try std.testing.expectEqual(ModelCommand.open, modelCommand("  /model   \n").?);
-    try std.testing.expectEqualStrings("pb/m2", modelCommand("/model pb/m2 ").?.select);
-    try std.testing.expectEqualStrings("m2", modelCommand("/model\tm2").?.select);
-    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model a b").?);
-    try std.testing.expectEqual(ModelCommand.usage, modelCommand("/model is a command").?);
-    try std.testing.expectEqual(null, modelCommand("/modelx"));
-    try std.testing.expectEqual(null, modelCommand("say /model"));
+fn expectCommand(line: []const u8, command: Command, rest: []const u8) !void {
+    const parsed = parseCommand(line) orelse return error.TestExpectedCommand;
+    try std.testing.expectEqual(command, parsed.command);
+    try std.testing.expectEqualStrings(rest, parsed.rest);
+}
+
+test "a command is the first token when it is a registered name" {
+    try expectCommand("/model", .model, "");
+    try expectCommand("  /model   \n", .model, "");
+    try expectCommand("/model pb/m2 ", .model, "pb/m2");
+    try expectCommand("/model\tm2", .model, "m2");
+    try expectCommand("/model a b", .model, "a b");
+    try std.testing.expectEqual(null, parseCommand("/modelx"));
+    try std.testing.expectEqual(null, parseCommand("say /model"));
+    try std.testing.expectEqual(null, parseCommand("/usr/bin/env is a path"));
+    try expectCommand("/quit", .quit, "");
+    try expectCommand("/exit", .quit, "");
+    try expectCommand(" /hotkeys", .hotkeys, "");
+    try expectCommand("/config now", .config, "now");
+    try expectCommand("/logout other", .logout, "other");
+    try std.testing.expectEqual(null, parseCommand("/exits"));
+    try std.testing.expectEqual(null, parseCommand("/"));
+}
+
+test "the registry decides which arguments a command takes" {
+    try std.testing.expect(spec(.model).accepts(""));
+    try std.testing.expect(spec(.model).accepts("pb/m2"));
+    try std.testing.expect(!spec(.model).accepts("a b"));
+    try std.testing.expect(spec(.quit).accepts(""));
+    try std.testing.expect(!spec(.quit).accepts("now"));
+    try std.testing.expect(!spec(.config).accepts("x"));
+    try std.testing.expect(spec(.logout).accepts(""));
+    try std.testing.expect(!spec(.logout).accepts("a b"));
+}
+
+test "every command and alias appears in the hotkeys text" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeHotkeys(&out.writer, .{ .submit = .@"ctrl+enter" });
+    const written = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, written, "ctrl+enter") != null);
+    for (commands) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, written, entry.usage) != null);
+        for (entry.names) |name| try std.testing.expect(std.mem.indexOf(u8, written, name) != null);
+    }
 }
 
 fn lineStart(bytes: []const u8, cursor: usize) usize {
@@ -620,12 +828,12 @@ fn interactive(a: std.mem.Allocator, operation: foo.io.Context, options: Options
                 const status = ui.status();
                 output.clearRetainingCapacity();
                 const picker: ?view.PickerView = if (ui.picker) |*picker| .{
+                    .items = picker.items,
                     .rows = picker.rows.items,
                     .filter = picker.filter.items,
                     .cursor = picker.cursor,
                     .scroll = &picker.scroll,
                     .current = ui.selected(),
-                    .empty = "No model is ready. Run foo models --all to see what each provider needs",
                 } else null;
                 try ui.frame.render(&output, size, &ui.log, ui.preview.items, ui.editor.items, ui.cursor, status, picker, if (no_color) null else options.settings.colors);
                 if (output.items.len != 0) writer.send(operation.io, output.items);

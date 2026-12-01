@@ -18,6 +18,22 @@ The status row ends with the current `provider/id`. A notice (a failure, a usage
 
 The host supplies this through `Options.models` and `Options.selected`; without them `/model` reports that switching is unavailable. The `tui` module itself never reads credentials or configuration layers.
 
+## Slash commands
+
+`commands` in `root.zig` is the registry. Each `Spec` names a `Command`, its name and aliases, a usage synopsis, a one-line summary, a busy rule (`allow` or `refuse`), and an argument shape (`none` or `one_token`). `parseCommand` matches the first token of the trimmed editor text against every name, so `/modelx`, `say /model`, and a line that starts with a path are prompts. `Ui.submit` applies the table in one place, before any run checks: a line the argument shape rejects shows `usage: <synopsis>`, and a `refuse` command during a run shows `busy`. In both cases the editor keeps the text. A new command adds an enum member, a table row, and a handler arm.
+
+| Command | While a run is active | Effect |
+| --- | --- | --- |
+| `/model [PROVIDER/MODEL]` | refused | Switches models or opens the model picker. |
+| `/quit`, `/exit` | allowed | Quits as the quit key does. |
+| `/hotkeys` | allowed | Lists the four configured keys, the fixed keys, and every registry row. |
+| `/config` | allowed | Shows the redacted effective configuration as JSON from `Options.config`. Without it: `configuration is unavailable`. |
+| `/logout [PROVIDER]` | refused | Removes a stored login through `Options.auth`. Without it: `logout is unavailable`. |
+
+`/hotkeys` and `/config` write host text: a transcript entry in the `host` style, drawn in the status color. Host text goes to `view.Log` only. It never enters the conversation history, the journal, or a request. The transcript keeps the last 384 rows and up to 16 KiB per entry, so a long `/config` shows its tail.
+
+`/logout provider` removes that provider's entry from the authentication store and shows `logged out of provider`. A provider with no stored entry gives `not logged in to provider`. Bare `/logout` opens the same picker `/model` uses, titled `Provider:`, with one row per stored login: provider, `api_key` or `oauth`, and the expiry as `foo auth list` prints it. Type to filter by provider, then press Enter to log out of the highlighted row. Ctrl+F does nothing in this picker. With nothing stored, the picker says `No stored login. Run foo auth login to add one`. A credential that comes only from an environment variable is not listed, because foo cannot remove it. Without a user configuration directory, both forms give the CLI's `FOO_CONFIG_DIR` sentence.
+
 The renderer uses the terminal's alternate screen and clips frames to the visible view. It redraws changed rows and coalesces streamed updates. Display retention is bounded separately from the committed conversation used for later prompts. The Unicode tables are generated from Unicode 16.0.0 data. The renderer assumes one cell for ambiguous-width characters and two for emoji presentation. Fonts and terminal Unicode versions can affect the cells users see.
 
 Linux and macOS use POSIX terminal modes. Windows uses console input records and VT output. On controlled exit the adapter restores saved modes. The cursor, alternate screen, and paste reset sequences require a usable output stream. Tests exercise native Unix PTY and Windows ConPTY behavior. [Native test and measurement commands](../../tests/tui/README.md).

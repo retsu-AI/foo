@@ -12,6 +12,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var models: Models = .{ .allocator = init.gpa };
     defer models.deinit();
+    var logins: Logins = .{};
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -36,6 +37,8 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .selected = "fixture/fixture",
         .models = models.interface(),
+        .config = .{ .context = &fixture, .json_fn = configJson },
+        .auth = logins.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -57,6 +60,13 @@ pub fn main(init: std.process.Init) !void {
             models.unwritable = true;
         } else if (std.mem.eql(u8, argument, "--no-ready-models")) {
             models.none_ready = true;
+        } else if (std.mem.eql(u8, argument, "--no-config")) {
+            options.config = null;
+        } else if (std.mem.eql(u8, argument, "--no-auth")) {
+            options.auth = null;
+        } else if (std.mem.eql(u8, argument, "--long-login")) {
+            logins.stored[logins.count] = .{ .provider = &long_provider, .method = .api_key, .detail = "no expiry" };
+            logins.count += 1;
         } else return error.InvalidArgument;
     }
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
@@ -74,6 +84,11 @@ pub fn main(init: std.process.Init) !void {
 fn now(context: *anyopaque) u64 {
     const io: *std.Io = @ptrCast(@alignCast(context));
     return @intCast(@max(0, std.Io.Clock.awake.now(io.*).toMilliseconds()));
+}
+
+fn configJson(_: *anyopaque, operation: foo.io.Context) foo.io.Error![]const u8 {
+    try operation.check();
+    return "{\n  \"selected\": {\n    \"provider\": \"fixture\",\n    \"model\": \"fixture\"\n  },\n  \"credential\": \"[redacted]\"\n}";
 }
 
 const declarations = [_]foo.tool.Declaration{.{
@@ -329,3 +344,38 @@ const Models = struct {
         return null;
     }
 };
+
+/// A scripted `tui.Auth`: two stored logins, removed in memory.
+const Logins = struct {
+    stored: [3]tui.Login = .{
+        .{ .provider = "fixture", .method = .api_key, .detail = "no expiry" },
+        .{ .provider = "other", .method = .oauth, .detail = "expires in 3h" },
+        undefined,
+    },
+    count: usize = 2,
+    message: [300]u8 = undefined,
+
+    fn interface(self: *Logins) tui.Auth {
+        return .{ .context = self, .list_fn = list, .logout_fn = logout };
+    }
+
+    fn list(raw: *anyopaque, operation: foo.io.Context) foo.io.Error!tui.Logins {
+        const self: *Logins = @ptrCast(@alignCast(raw));
+        try operation.check();
+        return .{ .logins = self.stored[0..self.count] };
+    }
+
+    fn logout(raw: *anyopaque, operation: foo.io.Context, provider: []const u8) foo.io.Error!tui.Logout {
+        const self: *Logins = @ptrCast(@alignCast(raw));
+        try operation.check();
+        for (self.stored[0..self.count], 0..) |login, index| {
+            if (!std.mem.eql(u8, login.provider, provider)) continue;
+            std.mem.copyForwards(tui.Login, self.stored[index .. self.count - 1], self.stored[index + 1 .. self.count]);
+            self.count -= 1;
+            return .removed;
+        }
+        return .{ .failed = std.fmt.bufPrint(&self.message, "not logged in to {s}", .{provider}) catch "not logged in" };
+    }
+};
+
+const long_provider: [300]u8 = @splat('x');

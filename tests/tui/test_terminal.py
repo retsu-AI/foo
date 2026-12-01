@@ -403,6 +403,148 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("model switching is unavailable", start=start)
         self.quit(peer)
 
+    def test_tui_quit_and_exit_restore_the_terminal(self):
+        for command in ("/quit", "/exit"):
+            with self.subTest(command=command):
+                peer = self.tui()
+                self.submit(peer, command)
+                self.restored(peer)
+                if not IS_WINDOWS:
+                    peer.expect(b"\x1b[?1049l")
+
+    def test_tui_quit_while_a_run_is_active(self):
+        peer = self.tui()
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        self.submit(peer, "/exit")
+        self.restored(peer)
+
+    def test_tui_zero_argument_command_with_an_argument_is_usage(self):
+        peer = self.tui()
+        start = self.submit(peer, "/quit now")
+        peer.expect("usage: /quit  fixture/fixture", start=start)
+        peer.expect("> /quit now", start=start)
+        self.quit(peer)
+
+    @unittest.skipIf(IS_WINDOWS, "this fixture spells Ctrl+Enter as xterm enhanced input")
+    def test_tui_hotkeys_lists_keys_and_commands_as_host_text(self):
+        peer = self.tui("--keys", columns=100, rows=30)
+        peer.send("/hotkeys")
+        peer.send(b"\x1b[13;5u")
+        screen = peer.expect_visible("Commands")
+        joined = "\n".join(screen)
+        for text in ("ctrl+enter", "submit the prompt", "page up, page down", "escape",
+                     "/model [PROVIDER/MODEL]", "/quit, /exit", "/hotkeys", "/config"):
+            self.assertIn(text, joined, screen)
+        self.quit(peer, b"\x03")
+
+    def test_tui_config_is_host_text_the_model_never_sees(self):
+        peer = self.tui()
+        start = self.submit(peer, "/config")
+        peer.expect('"credential": "[redacted]"', start=start)
+        start = self.submit(peer, "history")
+        peer.expect("history: 0 previous prompts", start=start)
+        self.quit(peer)
+
+    def test_tui_config_runs_while_busy_and_reports_unavailable(self):
+        peer = self.tui()
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/config")
+        peer.expect('"provider": "fixture"', start=start)
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
+        self.quit(peer)
+        peer = self.tui("--no-config")
+        start = self.submit(peer, "/config")
+        peer.expect("configuration is unavailable", start=start)
+        self.quit(peer)
+
+    def test_tui_logout_picker_lists_stored_logins_and_logs_out(self):
+        peer = self.tui()
+        start = self.submit(peer, "/logout")
+        peer.expect("Pick a login to remove", start=start)
+        peer.expect("> fixture", start=start)
+        peer.expect("api_key", start=start)
+        peer.expect("other", start=start)
+        peer.expect("expires in 3h", start=start)
+        self.assertNotIn(b"fixture-mini", peer.capture()[start:])
+        start = peer.mark()
+        peer.send("oth")
+        peer.expect("Provider: oth", start=start)
+        peer.expect("> other", start=start)
+        start = peer.mark()
+        peer.send(b"\x06")
+        peer.send("\r")
+        peer.expect("logged out of other", start=start)
+        screen = peer.expect_visible("logged out of other")
+        self.assertNotIn("Pick a login", " ".join(screen), screen)
+        start = self.submit(peer, "/logout")
+        peer.expect("> fixture", start=start)
+        screen = peer.expect_visible("Pick a login to remove")
+        self.assertNotIn("other", "\n".join(screen[:-1]), screen)
+        peer.send(b"\x1b")
+        peer.expect("Ready  fixture/fixture", start=start)
+        self.quit(peer)
+
+    def test_tui_logout_direct_unknown_usage_and_busy(self):
+        peer = self.tui()
+        start = self.submit(peer, "/logout other")
+        peer.expect("logged out of other", start=start)
+        start = self.submit(peer, "/logout other")
+        peer.expect("not logged in to other", start=start)
+        start = self.submit(peer, "/logout nope")
+        peer.expect("not logged in to nope", start=start)
+        start = self.submit(peer, "/logout a b")
+        peer.expect("usage: /logout [PROVIDER]", start=start)
+        peer.expect("> /logout a b", start=start)
+        peer.send(b"\x7f" * len("/logout a b"))
+        start = self.submit(peer, "slow")
+        peer.expect("slow chunk 1", start=start)
+        start = self.submit(peer, "/logout fixture")
+        peer.expect("busy  fixture/fixture", start=start)
+        peer.expect("> /logout fixture", start=start)
+        peer.send(b"\x03")
+        peer.expect("Cancelled", start=start)
+        peer.send(b"\x7f" * len("/logout fixture"))
+        start = self.submit(peer, "/logout")
+        peer.expect("> fixture", start=start)
+        peer.send(b"\x1b")
+        self.quit(peer)
+
+    def test_tui_logout_picker_refuses_a_provider_it_cannot_hold(self):
+        peer = self.tui("--long-login")
+        start = self.submit(peer, "/logout")
+        peer.expect("Pick a login to remove", start=start)
+        start = peer.mark()
+        peer.send("xxx")
+        peer.expect("> xxx", start=start)
+        start = peer.mark()
+        peer.send("\r")
+        peer.expect("provider name is too long", start=start)
+        self.assertNotIn(b"logged out of", peer.capture()[start:])
+        peer.send(b"\x1b")
+        start = self.submit(peer, "/logout")
+        peer.expect("> fixture", start=start)
+        peer.expect("xxxxxxxx", start=start)
+        peer.send(b"\x1b")
+        self.quit(peer)
+
+    def test_tui_logout_picker_with_nothing_stored_and_without_auth(self):
+        peer = self.tui(columns=60, rows=10)
+        self.submit(peer, "/logout fixture")
+        start = self.submit(peer, "/logout other")
+        peer.expect("logged out of other", start=start)
+        start = self.submit(peer, "/logout")
+        peer.expect("No stored login. Run foo auth login to add one", start=start)
+        peer.send(b"\x1b")
+        peer.expect("Ready  fixture/fixture", start=start)
+        self.quit(peer)
+        peer = self.tui("--no-auth")
+        start = self.submit(peer, "/logout")
+        peer.expect("logout is unavailable", start=start)
+        self.quit(peer)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
