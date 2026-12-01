@@ -8,6 +8,7 @@ const config = @import("configuration");
 pub const arguments = @import("arguments.zig");
 pub const login = @import("login.zig");
 pub const models = @import("models.zig");
+pub const favorites = @import("favorites.zig");
 const rpc = @import("rpc.zig");
 
 const process = @import("process.zig");
@@ -712,4 +713,5 @@ test {
     _ = arguments;
     _ = login;
     _ = models;
+    _ = favorites;
 }
