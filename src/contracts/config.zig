@@ -61,6 +61,21 @@ pub const CatalogModel = struct {
     route: ?Route = null,
     pub const Route = struct { family: Family, base_path: []const u8 };
 };
+/// A reasoning level the request encoder writes in each family's own field.
+pub const Reasoning = enum {
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+    max,
+    xhigh,
+
+    /// Anthropic Messages has no minimal or xhigh effort.
+    pub fn supports(self: Reasoning, family: Family) bool {
+        return family != .anthropic_messages or (self != .minimal and self != .xhigh);
+    }
+};
 pub const default_max_output_tokens = 4096;
 pub const ModelEntry = struct {
     id: []const u8,
@@ -68,6 +83,7 @@ pub const ModelEntry = struct {
     options_json: []const u8 = "{}",
     max_output_tokens: u32 = default_max_output_tokens,
     endpoint: ?[]const u8 = null,
+    reasoning: ?Reasoning = null,
 };
 pub const Model = struct {
     family: Family,
@@ -77,6 +93,8 @@ pub const Model = struct {
     headers: []const Header = &.{},
     options_json: []const u8 = "{}",
     max_output_tokens: u32 = default_max_output_tokens,
+    /// Overrides any reasoning field in `options_json`. Null leaves `options_json` alone.
+    reasoning: ?Reasoning = null,
 };
 pub const Backend = enum { local, client };
 pub const PermissionMode = enum { allow, ask, deny };

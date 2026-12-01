@@ -7,6 +7,7 @@ pub fn encode(a: std.mem.Allocator, request: p.Request) p.Error![]const u8 {
     try validate(request);
     const j: c.Json = .{ .a = a };
     var root = try options(j, request);
+    try reasoningLevel(j, &root, request);
     try j.text(&root, "model", request.model.id);
     try j.put(&root, "stream", .{ .bool = true });
     const chat_config = try chatOptions(a, request);
@@ -167,6 +168,29 @@ fn options(j: c.Json, request: p.Request) p.Error!c.Value {
         } else return error.InvalidInput;
     }
     return root;
+}
+
+fn reasoningLevel(j: c.Json, root: *c.Value, request: p.Request) p.Error!void {
+    const level = request.model.reasoning orelse return;
+    if (!level.supports(request.model.family)) return error.Rejected;
+    const effort: c.Value = .{ .string = @tagName(level) };
+    switch (request.model.family) {
+        .openai_responses => {
+            const entry = try root.object.getOrPut(j.a, "reasoning");
+            if (!entry.found_existing) entry.value_ptr.* = j.object();
+            try j.put(entry.value_ptr, "effort", effort);
+        },
+        .openai_chat => try j.put(root, "reasoning_effort", effort),
+        .anthropic_messages => if (level == .none) {
+            _ = root.object.swapRemove("output_config");
+            try j.put(root, "thinking", try j.typed("disabled"));
+        } else {
+            var output = j.object();
+            try j.put(&output, "effort", effort);
+            try j.put(root, "output_config", output);
+            try j.put(root, "thinking", try j.typed("adaptive"));
+        },
+    }
 }
 
 fn oneOf(value: c.Value, choices: []const []const u8) p.Error!void {
