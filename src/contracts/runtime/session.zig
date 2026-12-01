@@ -267,6 +267,14 @@ pub const Session = struct {
         if (failure) |err| return err;
     }
 
+    /// Closes every peer under the cleanup deadline. A host that frees reloaded settings, which
+    /// open peers borrow, calls this first.
+    pub fn closePeersAfter(self: *Session, operation: io.Context) void {
+        self.closePeers(operation) catch {
+            std.Io.File.stderr().writeStreamingAll(operation.io, "foo: MCP cleanup could not be confirmed\n") catch {};
+        };
+    }
+
     pub fn closeAfter(self: *Session, operation: io.Context) void {
         const cancel: io.Cancellation = .{};
         self.deinit(cleanupContext(operation, &cancel, self.settings.launch.process.cleanup_ms)) catch {
@@ -293,8 +301,11 @@ pub const Session = struct {
     /// Takes the model of a switch or a restored selection. Everything else stays the launch
     /// configuration: cached MCP peers borrow `mcp_servers` and `launch` from it for the life of
     /// the session, and a switch resolves the same layers with another model anyway.
+    /// The provenance comes along because `switched` resolved the new model's entries, such as
+    /// `model.reasoning`, and the old list may live in an arena the caller is about to free.
     pub fn switchModel(self: *Session, switched: configuration.Effective) void {
         self.settings.runtime.model = switched.runtime.model;
+        self.settings.runtime.provenance = switched.runtime.provenance;
         self.settings.selected = switched.selected;
     }
 

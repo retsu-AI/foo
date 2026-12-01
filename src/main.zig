@@ -223,6 +223,8 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
     defer mcp_view.deinit();
     var reloader = runtime.Reloader.init(&switcher);
     defer reloader.deinit();
+    // Open peers borrow the reloaded servers, so they close before `reloader` frees them.
+    defer session.closePeersAfter(operation);
     const selected = std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ settings.selected.provider, settings.selected.model }) catch {
         report(operation.io, "OutOfMemory");
         return .host;

@@ -138,6 +138,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.respond(405)
 
+    def do_DELETE(self):
+        self.server.deletes.append((self.path, dict(self.headers)))
+        self.respond(200)
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, request))
@@ -146,13 +150,22 @@ class Handler(BaseHTTPRequestHandler):
             self.server.provider_accounts.append(self.headers.get("chatgpt-account-id"))
             self.server.provider_headers.append(dict(self.headers))
             self.respond(200, chat_reply(request), "text/event-stream")
-        elif self.path in ("/mcp", "/modern") and "id" in request:
+        elif self.path in ("/mcp", "/modern", "/session") and "id" in request:
             modern = self.path == "/modern"
             if modern:
                 assert self.headers["Mcp-Method"] == request["method"]
                 assert self.headers["MCP-Protocol-Version"] == MODERN
-            self.respond(200, json.dumps(mcp_reply(request, modern)).encode())
-        elif self.path == "/mcp" and request["method"] == "notifications/initialized":
+            body = json.dumps(mcp_reply(request, modern)).encode()
+            if self.path == "/session" and request["method"] == "initialize":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("MCP-Session-Id", "fixture-session")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.respond(200, body)
+        elif self.path in ("/mcp", "/session") and request["method"] == "notifications/initialized":
             self.respond(202)
         else:
             self.respond(404)
@@ -171,6 +184,7 @@ class Production(unittest.TestCase):
         self.server.provider_authorizations = []
         self.server.provider_accounts = []
         self.server.provider_headers = []
+        self.server.deletes = []
         worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
 
@@ -907,6 +921,51 @@ class Production(unittest.TestCase):
         self.assertEqual(self.provider_requests()[-1]["model"], "second")
         self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
         peer.send(b"\x11")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+    def test_tui_quit_after_reload_closes_the_http_peer_with_reloaded_headers(self):
+        web = {"id": "web", "revision": LEGACY, "transport": {"http": {"url": self.origin + "/session",
+               "headers": [{"name": "X-Peer", "value": "first"}]}}}
+        self.config(mcp_servers=[web], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        web["transport"]["http"]["headers"] = [{"name": "X-Peer", "value": "reloaded"}]
+        self.config(mcp_servers=[web], permissions="allow")
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect web\r")
+        peer.expect("web: connected", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual([(path, headers.get("X-Peer"), headers.get("MCP-Session-Id")) for path, headers in self.server.deletes],
+                         [("/session", "reloaded", "fixture-session")])
+
+    def test_tui_config_after_thinking_and_a_model_switch(self):
+        models = {"models": {"fixture": {}, "second": {}}}
+        self.config(provider=models)
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        for command, reply in (("/thinking low", "thinking set to low"), ("/model local/second", "model: local/second")):
+            start = peer.mark()
+            peer.send(command + "\r")
+            peer.expect(reply, start=start)
+        # `/config` reads the provenance list a switch used to free; the pane shows only its tail.
+        start = peer.mark()
+        peer.send("/config\r")
+        peer.expect('"prompt_files"', start=start)
+        start = peer.mark()
+        peer.send("/thinking high\r")
+        peer.expect("thinking set to high", start=start)
+        start = peer.mark()
+        peer.send("/config\r")
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        self.assertEqual(self.provider_requests()[-1].get("reasoning_effort"), "high")
+        peer.send(b"\x04")
         self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
 
     def test_tui_journals_the_launch_model_so_resume_keeps_the_provider(self):
