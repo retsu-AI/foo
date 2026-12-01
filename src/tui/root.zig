@@ -78,6 +78,16 @@ pub const LoginHost = struct {
     oauth_fn: *const fn (*anyopaque, std.mem.Allocator, foo.io.Context, []const u8, LoginNotices) foo.io.Error!?[]const u8,
 };
 
+/// The outcome of `/thinking LEVEL`. `failed` is the status row sentence.
+pub const Thought = union(enum) { model: foo.config.Model, failed: []const u8 };
+
+/// The host side of `/thinking`. Returned slices stay valid until the next call on the same context.
+pub const Thinking = struct {
+    context: *anyopaque,
+    /// Sets `level` on the current model, journals it, and makes it the model of the next run.
+    set_fn: *const fn (*anyopaque, foo.io.Context, foo.config.Reasoning) foo.io.Error!Thought,
+};
+
 pub const Options = struct {
     runner: foo.host.Runner,
     input: foo.host.RunInput,
@@ -92,12 +102,13 @@ pub const Options = struct {
     config: ?Config = null,
     auth: ?Auth = null,
     login: ?LoginHost = null,
+    thinking: ?Thinking = null,
 };
 
 const selected_capacity = 256;
 const secret_capacity = 16 * 1024;
 
-const Command = enum { model, quit, hotkeys, config, logout, login, copy };
+const Command = enum { model, quit, hotkeys, config, logout, login, copy, thinking };
 
 const Spec = struct {
     command: Command,
@@ -125,6 +136,7 @@ const commands = [_]Spec{
     .{ .command = .logout, .names = &.{"/logout"}, .usage = "/logout [PROVIDER]", .summary = "remove a stored login, or pick one", .busy = .refuse, .argument = .one_token },
     .{ .command = .login, .names = &.{"/login"}, .usage = "/login [PROVIDER]", .summary = "log in to a provider, or list providers", .busy = .refuse, .argument = .one_token },
     .{ .command = .copy, .names = &.{"/copy"}, .usage = "/copy", .summary = "copy the last answer to the clipboard", .busy = .allow, .argument = .none },
+    .{ .command = .thinking, .names = &.{"/thinking"}, .usage = "/thinking [LEVEL]", .summary = "show or set the reasoning level", .busy = .refuse, .argument = .one_token },
 };
 
 comptime {
@@ -386,6 +398,7 @@ const Ui = struct {
                 .model => return self.runModelCommand(parsed.rest),
                 .logout => return self.runLogoutCommand(parsed.rest),
                 .login => return self.runLoginCommand(parsed.rest),
+                .thinking => return self.runThinkingCommand(parsed.rest),
                 .quit => self.quit = true,
                 .hotkeys => try self.hotkeys(),
                 .config => try self.showConfig(),
@@ -549,6 +562,29 @@ const Ui = struct {
     }
 
     /// `/logout` with no argument opens the picker on the stored logins; with one it logs out.
+    /// `/thinking` with no argument shows the level of the next run; with one it sets it.
+    fn runThinkingCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
+        const host = self.options.thinking orelse return self.warn("thinking is unavailable");
+        const model = self.options.input.settings.model;
+        if (argument.len == 0) {
+            self.clearEditor();
+            const current = if (model.reasoning) |level| @tagName(level) else "not set, the model options decide";
+            self.notice = .{ .text = std.fmt.bufPrint(&self.reason, "thinking: {s}", .{current}) catch "thinking", .failed = false };
+            return;
+        }
+        const level = std.meta.stringToEnum(foo.config.Reasoning, argument) orelse
+            return self.warn(std.fmt.bufPrint(&self.reason, "unknown thinking level {s}; use one of {s}", .{ argument, foo.config.Reasoning.accepted(model.family) }) catch "unknown thinking level");
+        if (!level.supports(model.family)) return self.warn(level.refusal(&self.reason, model.family));
+        self.clearEditor();
+        switch (try host.set_fn(host.context, self.operation, level)) {
+            .failed => |message| self.warn(message),
+            .model => |updated| {
+                self.options.input.settings.model = updated;
+                self.notice = .{ .text = std.fmt.bufPrint(&self.reason, "thinking set to {s}", .{@tagName(level)}) catch "thinking", .failed = false };
+            },
+        }
+    }
+
     fn runLogoutCommand(self: *Ui, argument: []const u8) foo.io.Error!void {
         const host = self.options.auth orelse return self.warn("logout is unavailable");
         var provider: [selected_capacity]u8 = undefined;
@@ -1019,7 +1055,7 @@ fn expectCompletions(line: []const u8, expected: []const []const u8) !void {
 }
 
 test "a typed command prefix completes to every entry with a name it starts" {
-    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy" });
+    try expectCompletions("/", &.{ "/model", "/quit", "/hotkeys", "/config", "/logout", "/login", "/copy", "/thinking" });
     try expectCompletions("/m", &.{"/model"});
     try expectCompletions("/e", &.{"/exit"});
     try expectCompletions("/lo", &.{ "/logout", "/login" });

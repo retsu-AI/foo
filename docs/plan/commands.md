@@ -28,7 +28,7 @@ The host supplies each capability as a function-pointer interface on `tui.Option
 | `/config` | none | allow | redacted effective configuration as JSON | T01 |
 | `/logout [provider]` | provider id | refuse | `auth.Store.remove`; bare `/logout` opens the `/model` picker over the stored logins and Enter removes one | T01 |
 | `/login [provider]` | provider id | refuse | `auth.Store.put` after a hidden-input API key or an OAuth flow off the render loop | T02 |
-| `/thinking [level]` | level | refuse | a typed reasoning level on the model, patched per family, journaled | T02 |
+| `/thinking [level]` | level | refuse | `foo.config.Reasoning` on the model, written per family by `request.zig`, journaled as a `reasoning` record and restored on `--resume`; Anthropic refuses `minimal` and `xhigh` | T02 |
 | `/mcp` | none | refuse | configured servers with connection state, and a peer control API for reconnect, enable, disable, and exposure | T02 |
 | `/reload` | none | refuse | re-resolve configuration and rebind the session | T02 |
 | `/copy` | none | allow | the last assistant message to the clipboard with OSC 52; terminals send no acknowledgement, so `copied` means the bytes were written | T02 |
@@ -52,7 +52,7 @@ A session directory holds one `journal.jsonl`. `journal.Store.create` fails with
 
 `runAuth` in `src/cli/root.zig` implements login, list, and logout. `auth.Flow` has optional `browser`, `device`, and `refresh` functions that take a `Prompt` for the URL or device code. The browser flow prints the URL and waits up to 120 seconds for the callback. The device flow polls until the code expires. `secret_input.read` sets raw mode on stdin, which the TUI already holds.
 
-`configuration.resolve` runs once at launch. `config.effectiveJson` redacts secrets. `cli.models.select` reruns `config.resolve` on every `/model` switch and takes only the model from the result. MCP peers borrow `mcp_servers` and `launch` for the life of the session. No field in `src/config` names a reasoning level. `src/providers/request.zig:135` validates `reasoning_effort`, `reasoning.effort`, `thinking.type`, and `output_config.effort` inside `options_json`.
+`configuration.resolve` runs once at launch. `config.effectiveJson` redacts secrets. `cli.models.select` reruns `config.resolve` on every `/model` switch and takes only the model from the result. MCP peers borrow `mcp_servers` and `launch` for the life of the session. No field in `src/config` names a reasoning level. (T02 adds `thinking` to the configuration, `--thinking`, and `Model.reasoning`.) `src/providers/request.zig:135` validates `reasoning_effort`, `reasoning.effort`, `thinking.type`, and `output_config.effort` inside `options_json`.
 
 `Session.peers` is private, opened on the first run that names a remote tool, and closed in `Session.deinit`. There is no list, reconnect, enable, or disable call. MCP OAuth is out of v1 per [the protocol plan](../protocols.md).
 

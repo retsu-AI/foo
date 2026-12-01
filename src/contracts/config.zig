@@ -75,6 +75,15 @@ pub const Reasoning = enum {
     pub fn supports(self: Reasoning, family: Family) bool {
         return family != .anthropic_messages or (self != .minimal and self != .xhigh);
     }
+
+    pub fn accepted(family: Family) []const u8 {
+        return if (family == .anthropic_messages) "none, low, medium, high, max" else "none, minimal, low, medium, high, max, xhigh";
+    }
+
+    /// The sentence for a level `family` has no field for. `buffer` holds at least 128 bytes.
+    pub fn refusal(self: Reasoning, buffer: []u8, family: Family) []const u8 {
+        return std.fmt.bufPrint(buffer, "{s} does not take thinking level {s}; use one of {s}", .{ @tagName(family), @tagName(self), accepted(family) }) catch unreachable;
+    }
 };
 pub const default_max_output_tokens = 4096;
 pub const ModelEntry = struct {

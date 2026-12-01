@@ -417,7 +417,7 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
         if (!level.value.supports(family)) {
             state.useOrigin(level.origin);
             state.report(level.origin.key, .invalid_value);
-            state.diagnostic.*.?.message = try unsupportedReasoning(state.a, level.value, family);
+            state.diagnostic.*.?.message = level.value.refusal(try state.a.alloc(u8, 128), family);
             return error.InvalidConfiguration;
         }
         state.settings.runtime.model.reasoning = level.value;
@@ -491,14 +491,4 @@ fn mergedOptionsJson(a: std.mem.Allocator, provider: Options, model: Options) Er
     defer merged.deinit(a);
     for (model.keys(), model.values()) |key, value| try merged.put(a, key, value);
     return optionsJson(a, merged);
-}
-
-/// The sentence for a level the family has no field for, naming the levels it takes.
-pub fn unsupportedReasoning(a: std.mem.Allocator, level: cfg.Reasoning, family: cfg.Family) error{OutOfMemory}![]const u8 {
-    var names: std.ArrayList(u8) = .empty;
-    for (std.enums.values(cfg.Reasoning)) |candidate| if (candidate.supports(family)) {
-        if (names.items.len != 0) try names.appendSlice(a, ", ");
-        try names.appendSlice(a, @tagName(candidate));
-    };
-    return std.fmt.allocPrint(a, "{s} does not take thinking level {s}; use one of {s}", .{ @tagName(family), @tagName(level), names.items });
 }

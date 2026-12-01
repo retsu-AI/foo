@@ -665,6 +665,30 @@ pub const ModelSwitcher = struct {
         return .{ .context = self, .list_fn = list, .select_fn = select, .favorite_fn = favorite };
     }
 
+    /// The host side of `/thinking`. It lives here because every later switch carries the level.
+    pub fn thinkingInterface(self: *ModelSwitcher) tui.Thinking {
+        return .{ .context = self, .set_fn = setThinking };
+    }
+
+    fn setThinking(raw: *anyopaque, operation: io.Context, level: foo.config.Reasoning) io.Error!tui.Thought {
+        const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.session.local) |*local| {
+            cli.models.recordReasoning(local.store.interface(), operation, level) catch |err| return switch (err) {
+                error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| shared,
+                else => .{ .failed = "the journal rejected the reasoning record" },
+            };
+        }
+        self.launch.model_patch.thinking = .{ .level = level, .location = "/thinking" };
+        self.session.settings.runtime.model.reasoning = level;
+        const provenance = try self.retained.allocator().dupe(foo.config.Provenance, self.session.settings.runtime.provenance);
+        for (provenance) |*entry| if (std.mem.eql(u8, entry.key, "model.reasoning")) {
+            entry.* = .{ .key = entry.key, .source = .command_line, .location = "/thinking", .input_key = "thinking" };
+        };
+        self.session.settings.runtime.provenance = provenance;
+        return .{ .model = self.session.settings.runtime.model };
+    }
+
     fn list(raw: *anyopaque, operation: io.Context) io.Error![]const tui.Choice {
         const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
         _ = self.arena.reset(.retain_capacity);

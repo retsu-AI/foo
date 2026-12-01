@@ -240,6 +240,7 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         .config = config_view.interface(),
         .auth = auth_view.interface(),
         .login = login_view.interface(),
+        .thinking = switcher.thinkingInterface(),
     } }) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);

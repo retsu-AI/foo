@@ -17,6 +17,7 @@ pub fn main(init: std.process.Init) !void {
         .marker = init.environ_map.get("FOO_TUI_TEST_KEY_FILE"),
         .release = init.environ_map.get("FOO_TUI_TEST_LOGIN_RELEASE"),
     };
+    var thinking: Thinking = .{ .models = &models };
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -44,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
         .config = .{ .context = &fixture, .json_fn = configJson },
         .auth = logins.interface(),
         .login = login.interface(),
+        .thinking = thinking.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -55,6 +57,8 @@ pub fn main(init: std.process.Init) !void {
             options.no_color = true;
         } else if (std.mem.eql(u8, argument, "--small-budget")) {
             options.input.settings.limits.transcript_bytes = 1024;
+        } else if (std.mem.eql(u8, argument, "--anthropic")) {
+            options.input.settings.model.family = .anthropic_messages;
         } else if (std.mem.eql(u8, argument, "--no-models")) {
             options.models = null;
         } else if (std.mem.eql(u8, argument, "--many-models")) {
@@ -71,11 +75,16 @@ pub fn main(init: std.process.Init) !void {
             options.auth = null;
         } else if (std.mem.eql(u8, argument, "--no-login")) {
             options.login = null;
+        } else if (std.mem.eql(u8, argument, "--no-thinking")) {
+            options.thinking = null;
+        } else if (std.mem.eql(u8, argument, "--thinking-journal-fails")) {
+            thinking.fail = true;
         } else if (std.mem.eql(u8, argument, "--long-login")) {
             logins.stored[logins.count] = .{ .provider = &long_provider, .method = .api_key, .detail = "no expiry" };
             logins.count += 1;
         } else return error.InvalidArgument;
     }
+    models.current = options.input.settings.model;
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
         error.Cancelled => std.process.exit(130),
         error.LimitExceeded => std.process.exit(2),
@@ -192,6 +201,10 @@ const Fixture = struct {
             };
             return finish(a, operation, sink, try std.fmt.allocPrint(a, "model: {s} at {s}, {d} replay blocks", .{ request.model.id, request.model.endpoint, replay_count }));
         }
+        if (std.mem.eql(u8, prompt, "level")) {
+            const level = if (request.model.reasoning) |value| @tagName(value) else "unset";
+            return finish(a, operation, sink, try std.fmt.allocPrint(a, "level: {s} on {s}", .{ level, request.model.id }));
+        }
         if (std.mem.eql(u8, prompt, "replay")) {
             const blocks = try a.dupe(foo.provider.Block, &.{
                 .{ .text = "replayed" },
@@ -257,6 +270,8 @@ const Models = struct {
     unwritable: bool = false,
     none_ready: bool = false,
     selects: usize = 0,
+    /// The model of the last switch, which `/thinking` changes as the host does.
+    current: foo.config.Model = undefined,
 
     const catalog = [_]tui.Choice{
         .{ .provider = "fixture", .id = "fixture", .name = "Fixture model", .context = "200K" },
@@ -323,12 +338,14 @@ const Models = struct {
             if (!std.mem.eql(u8, choice.provider, provider) or !std.mem.eql(u8, choice.id, id)) continue;
             const owned_provider = try a.dupe(u8, provider);
             const owned_id = try a.dupe(u8, id);
+            self.current = .{
+                .family = if (std.mem.eql(u8, provider, "other")) .anthropic_messages else .openai_responses,
+                .endpoint = try std.fmt.allocPrint(a, "https://{s}.invalid", .{provider}),
+                .id = owned_id,
+                .reasoning = self.current.reasoning,
+            };
             return .{ .model = .{
-                .model = .{
-                    .family = if (std.mem.eql(u8, provider, "other")) .anthropic_messages else .openai_responses,
-                    .endpoint = try std.fmt.allocPrint(a, "https://{s}.invalid", .{provider}),
-                    .id = owned_id,
-                },
+                .model = self.current,
                 .provider = owned_provider,
                 .id = owned_id,
             } };
@@ -437,5 +454,23 @@ const LoginFixture = struct {
             try sleep(operation, 20);
             if (std.Io.Dir.cwd().access(operation.io, path, .{})) |_| return null else |_| {}
         }
+    }
+};
+
+/// A scripted `tui.Thinking`: sets the level on the UI's current model, as the host does.
+const Thinking = struct {
+    models: *Models,
+    fail: bool = false,
+
+    fn interface(self: *Thinking) tui.Thinking {
+        return .{ .context = self, .set_fn = set };
+    }
+
+    fn set(raw: *anyopaque, operation: foo.io.Context, level: foo.config.Reasoning) foo.io.Error!tui.Thought {
+        const self: *Thinking = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.fail) return .{ .failed = "the journal rejected the reasoning record" };
+        self.models.current.reasoning = level;
+        return .{ .model = self.models.current };
     }
 };
