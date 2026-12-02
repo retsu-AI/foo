@@ -521,7 +521,8 @@ const Servers = struct {
     }
 };
 
-/// A scripted `tui.Reload`: the files now say status cyan, quit Ctrl+Q, and another endpoint.
+/// A scripted `tui.Reload`: the files now say assistant yellow, status cyan, quit Ctrl+Q, and another
+/// endpoint.
 const Reloads = struct {
     fails: bool = false,
 
@@ -538,7 +539,7 @@ const Reloads = struct {
                 .model = .{ .family = .openai_responses, .endpoint = "https://reloaded.invalid", .id = "fixture" },
                 .cwd = ".",
             },
-            .tui = .{ .keys = .{ .quit = .@"ctrl+q" }, .colors = .{ .status = .cyan } },
+            .tui = .{ .keys = .{ .quit = .@"ctrl+q" }, .colors = .{ .assistant = .yellow, .status = .cyan } },
             .provider = "fixture",
             .id = "fixture",
         } };

@@ -331,6 +331,12 @@ pub const Frame = struct {
         self.allocator.free(self.last.ptr[0..row_count]);
     }
 
+    /// The next render clears the screen and draws every row, as after a resize. The row cache
+    /// compares content and style, not the colors a style maps to.
+    pub fn invalidate(self: *Frame) void {
+        self.size = .{ .columns = 0, .rows = 0 };
+    }
+
     pub fn render(
         self: *Frame,
         output: *std.ArrayList(u8),

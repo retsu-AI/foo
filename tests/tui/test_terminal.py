@@ -902,6 +902,8 @@ class NativeScenarios(unittest.TestCase):
         peer.expect("model: fixture at https://fixture.invalid", start=start)
         start = self.submit(peer, "/reload")
         self.assertColored(peer, "configuration reloaded", 36, start)
+        # The reply drawn before the reload is drawn again in the reloaded assistant color.
+        self.assertColored(peer, "model: fixture at https://fixture.invalid", 33, start)
         start = self.submit(peer, "which")
         peer.expect("model: fixture at https://reloaded.invalid", start=start)
         self.assertColored(peer, "Completed  fixture/fixture", 36, start)

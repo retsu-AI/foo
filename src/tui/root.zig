@@ -768,6 +768,7 @@ const Ui = struct {
                 // The host may have freed the previous settings, so nothing reads them from here.
                 self.options.input.settings = next.runtime;
                 self.options.settings = next.tui;
+                self.frame.invalidate();
                 self.history.budget.limit = @max(next.runtime.limits.transcript_bytes, self.history.budget.used);
                 var qualified: [selected_capacity]u8 = undefined;
                 self.setSelected(std.fmt.bufPrint(&qualified, "{s}/{s}", .{ next.provider, next.id }) catch &qualified);
