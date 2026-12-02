@@ -6,3 +6,5 @@ __pycache__/
 .agents/**/node_modules/
 opencode.json
 foo.json
+node_modules/
+packages/docs/dist/

@@ -6,7 +6,8 @@ The flake supplies development shells and environment checks for foo. It uses on
 | --- | --- |
 | `default.nix` | Supported Nix systems and composition |
 | `toolchain.nix` | Exact Zig and compatible ZLS versions, with assertions on upgrades |
-| `tools.nix` | Workflow, Nix, documentation, and interactive tool groups |
+| `tools.nix` | Workflow, Nix, documentation, TypeScript, and interactive tool groups |
+| `nub.nix` | Nub, packaged from its checksummed GitHub release because nixpkgs does not carry it |
 | `shells.nix` | Development/CI shells and worktree-friendly cache defaults |
 | `transport.nix` | Curl with OpenSSL and c-ares. foo supplies the trust roots |
 | `transport-sources.json` | Source versions and checksums shared by Nix and native CI |
@@ -27,7 +28,20 @@ nix develop .#ci -c zig build test -Dmodule=transport
 nix develop .#ci -c python docs/plan/build.py --check
 ```
 
-The default shell includes Zig 0.17.1, ZLS 0.17.0, Git, ripgrep, jq, Nix formatting/lint tools, Python with Markdown, Node.js, Bun, GitHub CLI, uv, and hyperfine. Node.js and Bun support the bundled [pstack scripts](../docs/pstack.md). The CI shell omits editor and interactive tools. Both shells set `FOO_TRANSPORT_PREFIX` to the focused curl profile. Zig uses that prefix to translate the headers and link the library when the transport profile is present.
+The default shell includes Zig 0.17.1, ZLS 0.17.0, Git, ripgrep, jq, Nix formatting/lint tools, Python with Markdown, the TypeScript tools below, Bun, GitHub CLI, uv, and hyperfine. Bun runs only the bundled [pstack scripts](../docs/pstack.md). The CI shell omits ZLS, Bun, and the other interactive tools.
+
+## TypeScript tools
+
+Both shells carry one tool per job for the TypeScript workspace under `packages/`. Project scripts call these binaries from the shell, so `package.json` does not install a second copy.
+
+| Tool | Version | Job | Editor server |
+| --- | --- | --- | --- |
+| Node.js | 24 LTS | Runs every script and the Vite dev server | none |
+| Nub | 0.11.3 | Installs packages into `node_modules` and writes `nub.lock` with `nub install`. Runs scripts with `nub run` and TypeScript files with `nub <file>`, all on the shell's Node.js | none |
+| TypeScript | 7.0.2 | Type-checks with `tsc --noEmit`. Nub transpiles but never type-checks | `tsc --lsp --stdio` |
+| Biome | 2.6.8 | Formats and lints TypeScript, JSON, and CSS, configured by the root `biome.json` | `biome lsp-proxy` |
+
+Point an editor at the two language servers above. Helix, Neovim, and Zed accept those commands directly. The repository's TypeScript and Biome versions come from this shell, so an editor started inside `nix develop` uses the same versions as CI. Both shells set `FOO_TRANSPORT_PREFIX` to the focused curl profile. Zig uses that prefix to translate the headers and link the library when the transport profile is present.
 
 Zig's global cache is shared across worktrees and defaults to `$XDG_CACHE_HOME/zig` or `$HOME/.cache/zig`. The local cache defaults to `.zig-cache` under the directory where the shell is entered. Explicit cache settings are preserved. Build products remain workspace-local.
 

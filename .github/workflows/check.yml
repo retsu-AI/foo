@@ -38,3 +38,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/foo-zig-global
           key: ${{ steps.zig.outputs.global-cache-key }}
+  docs-site:
+    name: Documentation site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Check and build the site
+        run: |
+          nix develop .#ci -c nub install --frozen-lockfile
+          nix develop .#ci -c nub run check
+          nix develop .#ci -c nub run build

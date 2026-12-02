@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "foo-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "nub run --filter @foo/docs dev",
+    "build": "nub run --filter @foo/docs build",
+    "check": "nub run --filter @foo/docs check",
+    "format": "nub run --filter @foo/docs format",
+    "lint": "nub run --filter @foo/docs lint"
+  },
+  "packageManager": "nub@0.11.3",
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.11.3",
+      "onFail": "ignore"
+    }
+  }
+}
