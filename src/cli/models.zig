@@ -174,6 +174,7 @@ pub fn select(a: std.mem.Allocator, operation: foo.io.Context, launch: config.In
         return .{ .failed = .{ .message = try std.fmt.allocPrint(a, "unknown model {s}", .{qualified}), .exit = .usage } };
     var input = launch;
     input.model_optional = false;
+    input.defer_reasoning_check = false;
     input.readiness = null;
     input.model_patch = switch (rule) {
         .switched => .{ .ad_hoc = false },
@@ -189,6 +190,7 @@ pub fn select(a: std.mem.Allocator, operation: foo.io.Context, launch: config.In
 fn required(a: std.mem.Allocator, operation: foo.io.Context, launch: config.Input, resolver: *const auth.Resolver) SwitchError!Switch {
     var input = launch;
     input.model_optional = false;
+    input.defer_reasoning_check = false;
     input.readiness = null;
     return resolveLaunch(a, operation, input, resolver, null);
 }
@@ -264,7 +266,7 @@ pub fn prepare(a: std.mem.Allocator, operation: foo.io.Context, launch: config.I
                 .failed => |failure| return .{ .failed = failure },
                 .model => |restored| settings = restored,
             }
-        } else if (journal_level and settings.selected.provider.len != 0) switch (try required(a, operation, input, resolver)) {
+        } else if ((journal_level or launch.defer_reasoning_check) and settings.selected.provider.len != 0) switch (try required(a, operation, input, resolver)) {
             .failed => |failure| return .{ .failed = failure },
             .model => |selected| settings = selected,
         };
@@ -544,4 +546,22 @@ test "prepare restores the journal's reasoning level unless --thinking names one
     try testing.expectEqualStrings("config invalid_value from command_line at thinking: anthropic_messages does not take thinking level xhigh; use one of none, low, medium, high, max", refused.message);
     carried.model_patch.thinking = .{ .level = .max, .location = "/thinking" };
     try testing.expectEqual(cfg.Reasoning.max, (try select(a, operation, carried, &resolver, "claude/c", "local", .switched)).model.runtime.model.reasoning.?);
+
+    // A resume whose configured model refuses --thinking runs the journal's model, which takes it;
+    // a journal that restores the refusing model fails with the same sentence.
+    const claude_layers = [_]config.Layer{
+        layers[0],
+        .{ .source = .file, .data = .{ .json =
+        \\{"model":"claude/c"}
+        } },
+    };
+    var deferred: config.Input = .{ .cwd = cwd, .layers = &claude_layers, .model_optional = true, .defer_reasoning_check = true };
+    deferred.model_patch.thinking = .{ .level = .xhigh };
+    const deferred_effective = try config.resolve(a, operation, deferred, &diagnostic);
+    var on_local: ScriptedStore = .{ .recovered = .{ .provider = "local", .id = "fixture" }, .a = a };
+    try testing.expectEqual(cfg.Reasoning.xhigh, (try prepare(a, operation, deferred, &resolver, deferred_effective, on_local.interface(), .@"resume")).ready.settings.runtime.model.reasoning.?);
+    var on_claude: ScriptedStore = .{ .recovered = .{ .provider = "claude", .id = "c" }, .a = a };
+    try testing.expectEqualStrings(refused.message, (try prepare(a, operation, deferred, &resolver, deferred_effective, on_claude.interface(), .@"resume")).failed.message);
+    var unrecorded: ScriptedStore = .{ .recovered = null, .a = a };
+    try testing.expectEqualStrings(refused.message, (try prepare(a, operation, deferred, &resolver, deferred_effective, unrecorded.interface(), .@"resume")).failed.message);
 }

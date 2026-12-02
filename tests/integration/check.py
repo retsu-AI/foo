@@ -995,6 +995,42 @@ class Production(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout), (2, b""))
         self.assertEqual(refused.stderr, b"foo: missing or invalid credential in environment variable OTHER_KEY. Set OTHER_KEY\n")
 
+    def test_resume_checks_thinking_against_the_restored_model(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(
+            session={"directory": str(journal)},
+            providers={
+                "local": {"family": "openai_chat", "base_url": self.origin, "models": {"fixture": {}}},
+                "claude": {"family": "anthropic_messages", "base_url": self.origin, "credential": {"environment": "CLAUDE_KEY"}, "models": {"c": {}}},
+            },
+            model="claude/c",
+        )
+        env = {**self.env, "CLAUDE_KEY": "claude-secret"}
+        refusal = b"anthropic_messages does not take thinking level xhigh; use one of none, low, medium, high, max"
+        fresh = self.invoke("run", "--thinking", "xhigh", "--prompt", "x", "--config", self.profile, env=env)
+        self.assertEqual((fresh.returncode, fresh.stdout), (2, b""))
+        self.assertIn(refusal, fresh.stderr)
+        first = self.invoke("run", "--model", "local/fixture", "--prompt", "which", "--config", self.profile, env=env)
+        self.assertEqual((first.returncode, first.stdout), (0, b"Reply to which\n"), first.stderr)
+        resumed = self.invoke("run", "--resume", "--thinking", "xhigh", "--prompt", "again", "--config", self.profile, env=env)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"Reply to again\n"), resumed.stderr)
+        request = self.provider_requests()[-1]
+        self.assertEqual((request["model"], request.get("reasoning_effort")), ("fixture", "xhigh"))
+        peer = TerminalPeer(self.argv("tui", "--resume", "--thinking", "xhigh"), 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        peer = TerminalPeer(self.argv("tui", "--resume", "--model", "claude/c", "--thinking", "high"), 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  claude/c")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        refused = self.invoke("run", "--resume", "--thinking", "xhigh", "--prompt", "again", "--config", self.profile, env=env)
+        self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+        self.assertIn(refusal, refused.stderr)
+
     def test_tui_resume_needs_no_configured_model(self):
         journal = self.directory / "journal"
         journal.mkdir(mode=0o700)

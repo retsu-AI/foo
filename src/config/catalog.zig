@@ -414,7 +414,7 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
     else
         selected.value_ptr.thinking orelse self.thinking;
     if (reasoning) |level| {
-        if (!level.value.supports(family)) {
+        if (!input.defer_reasoning_check and !level.value.supports(family)) {
             state.useOrigin(level.origin);
             state.report(level.origin.key, .invalid_value);
             state.diagnostic.*.?.message = level.value.refusal(try state.a.alloc(u8, 128), family);

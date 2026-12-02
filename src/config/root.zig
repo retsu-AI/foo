@@ -56,6 +56,10 @@ pub const Input = struct {
     /// `foo models` lists providers whether or not anything selects a model. With this set,
     /// a missing selection leaves `runtime.model` empty and `selected` blank instead of failing.
     model_optional: bool = false,
+    /// A resume without `--model` or `--provider` runs the journal's model, not the configured
+    /// one, so the launch resolution accepts a reasoning level the configured model's family does
+    /// not take; `cli.models.prepare` clears this and checks the model the session runs.
+    defer_reasoning_check: bool = false,
 };
 pub const Process = struct {
     file_bytes: usize = 8 * 1024 * 1024,
