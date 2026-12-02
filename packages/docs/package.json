@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && nub scripts/guard.ts",
-    "check": "tsc --noEmit -p . && biome ci ../.. && nub scripts/guard.ts"
+    "check": "tsc --noEmit -p . && biome ci ../.. && nub scripts/guard.ts",
+    "format": "biome format --write ../..",
+    "lint": "biome lint ../..",
+    "bench:search": "nub scripts/search-bench.ts"
   },
   "dependencies": {
     "effect": "4.2.0"
