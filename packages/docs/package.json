@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@foo/docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && nub scripts/guard.ts",
+    "check": "tsc --noEmit -p . && biome ci ../.. && nub scripts/guard.ts"
+  },
+  "dependencies": {
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@fontsource/ibm-plex-mono": "5.3.0",
+    "@fontsource/source-serif-4": "5.3.1",
+    "@types/node": "24.19.4",
+    "vite": "8.4.0"
+  }
+}
