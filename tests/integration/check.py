@@ -924,6 +924,27 @@ class Production(unittest.TestCase):
         peer.send(b"\x11")
         self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
 
+    def test_tui_reload_refuses_new_journal_limits(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(session={"directory": str(journal)})
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        self.config(session={"directory": str(journal), "limits": {"max_record_bytes": 4096}})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("the session limits changed. Restart foo to use them", start=start)
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        self.config(session={"directory": str(journal)})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
     def test_tui_quit_after_reload_closes_the_http_peer_with_reloaded_headers(self):
         web = {"id": "web", "revision": LEGACY, "transport": {"http": {"url": self.origin + "/session",
                "headers": [{"name": "X-Peer", "value": "first"}]}}}

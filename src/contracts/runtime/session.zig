@@ -320,6 +320,9 @@ pub const Session = struct {
         const after = next.launch.session.directory;
         if ((before == null) != (after == null) or (before != null and !std.mem.eql(u8, before.?, after.?)))
             return "the session directory changed. Restart foo to use it";
+        // The open store enforces the limits it was built with. Without one nothing reads them.
+        if (self.local != null and !std.meta.eql(next.launch.session.limits, self.settings.launch.session.limits))
+            return "the session limits changed. Restart foo to use them";
         const slots = try self.app.allocator.alloc(Slot, next.runtime.mcp_servers.len);
         for (slots, next.runtime.mcp_servers) |*slot, server| slot.* = .{
             .server = server,
