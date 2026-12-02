@@ -27,6 +27,8 @@ The [successful native Nightly run](https://github.com/retsu-AI/foo/actions/runs
 | [Nix environment](../nix/README.md) | Development shells, toolchain versions, and environment checks |
 | [Continuous integration](ci.md) | Fast pull-request checks, nightly native coverage, and toolchain caches |
 
+The [documentation site](../packages/docs/README.md) renders the user manual, and in dev it also serves every file under `docs/` under `/internal`. Run it with `nub run dev`.
+
 See [the agent workflow guide](pstack.md) for installation, usage, and maintenance of the shared pstack skills.
 
 ## Target design and decisions
