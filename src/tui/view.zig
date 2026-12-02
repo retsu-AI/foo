@@ -310,6 +310,8 @@ pub const Frame = struct {
     status: Layout,
     picker: Layout,
     scroll: usize = 0,
+    /// Set by `invalidate`; the next render repaints as after a resize.
+    stale: bool = false,
 
     pub const Size = struct { columns: usize, rows: usize };
     const View = struct { start: usize, padding: usize };
@@ -334,7 +336,7 @@ pub const Frame = struct {
     /// The next render clears the screen and draws every row, as after a resize. The row cache
     /// compares content and style, not the colors a style maps to.
     pub fn invalidate(self: *Frame) void {
-        self.size = .{ .columns = 0, .rows = 0 };
+        self.stale = true;
     }
 
     pub fn render(
@@ -352,7 +354,8 @@ pub const Frame = struct {
     ) !void {
         const a = self.allocator;
         const width = size.columns;
-        const resized = !std.meta.eql(self.size, size);
+        const resized = self.stale or !std.meta.eql(self.size, size);
+        self.stale = false;
         if (resized) try output.appendSlice(a, "\x1b[2J");
         self.preview.reset(width);
         if (preview.len != 0) {
