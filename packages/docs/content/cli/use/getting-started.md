@@ -23,7 +23,11 @@ zig build
 zig build run -- --help
 ```
 
-The executable is `zig-out/bin/foo`. `zig build run` passes the arguments after `--` to it.
+The executable is `zig-out/bin/foo`. `zig build run` passes the arguments after `--` to it. Put the build output on `PATH` so the examples below can call `foo` directly.
+
+```sh
+export PATH="$PWD/zig-out/bin:$PATH"
+```
 
 ## Log in
 

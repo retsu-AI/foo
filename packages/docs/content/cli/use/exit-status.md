@@ -26,10 +26,14 @@ foo handles SIGINT and SIGTERM on Linux and macOS, and Ctrl+C and Ctrl+Break in 
 ## Scripting
 
 ```sh
-if ! foo run --prompt "$prompt" > answer.txt; then
-  case $? in
-    4) echo "provider failed; see stderr" ;;
-    7) echo "interrupted; inspect the journal before --resume" ;;
-  esac
-fi
+foo run --prompt "$prompt" > answer.txt
+status=$?
+case $status in
+  0) ;;
+  4) echo "provider failed; see stderr" ;;
+  7) echo "interrupted; inspect the journal before --resume" ;;
+  *) echo "foo exited with $status" ;;
+esac
 ```
+
+Read `$?` on the line right after `foo`. A negated test such as `if ! foo ...` resets it to 0.
