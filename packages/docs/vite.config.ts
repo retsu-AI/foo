@@ -8,7 +8,9 @@ import { ContentFrontmatter, ContentIslands } from "./src/content/vocabulary.ts"
 const internalCollection = (command: "build" | "serve") =>
   fileURLToPath(
     new URL(
-      command === "build" ? "./src/internal/collection.prod.ts" : "./src/internal/collection.dev.ts",
+      command === "build"
+        ? "./src/internal/collection.prod.ts"
+        : "./src/internal/collection.dev.ts",
       import.meta.url,
     ),
   )

@@ -12,7 +12,10 @@ const CodeMessage = UiSchema.TaggedEnum({
 
 const Copy = Command.make("Code/Copy", { args: { text: Schema.String } }, ({ text }) =>
   Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
-    Effect.match({ onSuccess: () => CodeMessage.Copied(), onFailure: () => CodeMessage.FailedCopy() }),
+    Effect.match({
+      onSuccess: () => CodeMessage.Copied(),
+      onFailure: () => CodeMessage.FailedCopy(),
+    }),
   ),
 )
 
@@ -30,18 +33,21 @@ const CodeBlock = Html.component({
       FailedCopy: () => "failed" as const,
     }),
   view: (h, state) =>
-    h.figure.class("code").attr("data-language", h.props.language).children(
-      h.figcaption.class("code-bar").children(
-        h.span.class("code-language").children(h.props.language),
-        h.button
-          .class("code-copy")
-          .attr("type", "button")
-          .attr("aria-live", "polite")
-          .on("click", CodeMessage.ClickedCopy())
-          .children(state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : "Copy"),
+    h.figure
+      .class("code")
+      .attr("data-language", h.props.language)
+      .children(
+        h.figcaption.class("code-bar").children(
+          h.span.class("code-language").children(h.props.language),
+          h.button
+            .class("code-copy")
+            .attr("type", "button")
+            .attr("aria-live", "polite")
+            .on("click", CodeMessage.ClickedCopy())
+            .children(state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : "Copy"),
+        ),
+        h.pre.attr("tabindex", "0").children(h.code.children(h.props.value)),
       ),
-      h.pre.attr("tabindex", "0").children(h.code.children(h.props.value)),
-    ),
 })
 
 export interface ProseOptions {
@@ -49,7 +55,11 @@ export interface ProseOptions {
   readonly skipFirstH1?: boolean
 }
 
-export const Prose = <Msg>(h: Html.H<Msg>, document: Markdown.Document, options: ProseOptions = {}) => {
+export const Prose = <Msg>(
+  h: Html.H<Msg>,
+  document: Markdown.Document,
+  options: ProseOptions = {},
+) => {
   const ids = headingIds(document)
   const firstH1 = document.blocks.find((block) => block._tag === "Heading" && block.level === 1)
   const body =
@@ -61,10 +71,16 @@ export const Prose = <Msg>(h: Html.H<Msg>, document: Markdown.Document, options:
       views: {
         Heading: (h, heading, content) => {
           const id = ids.get(heading)?.id ?? ""
-          return (h[`h${heading.level}`] as typeof h.h2).id(id).children(
-            content,
-            h.a.class("anchor").attr("href", `#${id}`).attr("aria-label", "Link to this section").children("§"),
-          )
+          return (h[`h${heading.level}`] as typeof h.h2)
+            .id(id)
+            .children(
+              content,
+              h.a
+                .class("anchor")
+                .attr("href", `#${id}`)
+                .attr("aria-label", "Link to this section")
+                .children("§"),
+            )
         },
         Link: (h, link, content) => {
           const url = options.rewriteLink?.(link.url) ?? link.url
@@ -91,19 +107,23 @@ export const Prose = <Msg>(h: Html.H<Msg>, document: Markdown.Document, options:
                 .class("task")
                 .attr("data-done", `${item.checked.value}`)
                 .children(
-                  h.span.class("task-box").attr("aria-label", item.checked.value ? "Done" : "Open").children(
-                    item.checked.value ? "✕" : "",
-                  ),
+                  h.span
+                    .class("task-box")
+                    .attr("aria-label", item.checked.value ? "Done" : "Open")
+                    .children(item.checked.value ? "✕" : ""),
                   blocks,
                 )
             : h.li.children(blocks),
       },
       islands: Markdown.islandsFor(ContentIslands, {
         Callout: (h, { tone }, content) =>
-          h.aside.class("callout").attr("data-tone", tone).children(
-            h.p.class("callout-label").children(tone === "warning" ? "Warning" : "Note"),
-            content,
-          ),
+          h.aside
+            .class("callout")
+            .attr("data-tone", tone)
+            .children(
+              h.p.class("callout-label").children(tone === "warning" ? "Warning" : "Note"),
+              content,
+            ),
       }),
     }),
   )

@@ -1,11 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "lib": [
-      "es2024",
-      "dom",
-      "dom.iterable"
-    ],
+    "lib": ["es2024", "dom", "dom.iterable"],
     "types": [
       "node",
       "vite/client",
@@ -13,14 +9,8 @@
       "effect/ui/html/HtmlServerViteDocument"
     ],
     "paths": {
-      "#internal/collection": [
-        "./src/internal/collection.prod.ts"
-      ]
+      "#internal/collection": ["./src/internal/collection.prod.ts"]
     }
   },
-  "include": [
-    "src",
-    "scripts",
-    "vite.config.ts"
-  ]
+  "include": ["src", "scripts", "vite.config.ts"]
 }

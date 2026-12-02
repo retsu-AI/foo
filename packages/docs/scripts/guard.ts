@@ -6,10 +6,7 @@ const root = fileURLToPath(new URL("..", import.meta.url))
 const repo = join(root, "../..")
 const dist = join(root, "dist")
 
-const pinned = [
-  "Load platform trust roots by default (U01)",
-  "Build the handoff first",
-]
+const pinned = ["Load platform trust roots by default (U01)", "Build the handoff first"]
 
 const walk = async (dir: string): Promise<Array<string>> => {
   const entries = await readdir(dir, { withFileTypes: true })
@@ -35,7 +32,9 @@ if (!(await exists(dist))) {
 
 const publicText = (
   await Promise.all(
-    (await walk(join(root, "content")))
+    (
+      await walk(join(root, "content"))
+    )
       .filter((file) => file.endsWith(".md"))
       .map((file) => readFile(file, "utf8")),
   )
@@ -43,7 +42,9 @@ const publicText = (
 
 const derived = (
   await Promise.all(
-    (await walk(join(repo, "docs")))
+    (
+      await walk(join(repo, "docs"))
+    )
       .filter((file) => file.endsWith(".md"))
       .map(async (file) => {
         const text = await readFile(file, "utf8")
@@ -55,10 +56,7 @@ const derived = (
   )
 ).flat()
 
-const canaries = [
-  ...pinned.map((heading) => ({ heading, source: "pinned" })),
-  ...derived,
-]
+const canaries = [...pinned.map((heading) => ({ heading, source: "pinned" })), ...derived]
 
 const textual = /\.(html|js|css|json|txt|xml|svg|map)$/
 const problems: Array<string> = []
@@ -90,4 +88,6 @@ if (problems.length > 0) {
   process.exit(1)
 }
 
-console.log(`guard: dist/ is clean (${canaries.length} canaries from docs/, no internal routes or links)`)
+console.log(
+  `guard: dist/ is clean (${canaries.length} canaries from docs/, no internal routes or links)`,
+)

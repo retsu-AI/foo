@@ -119,11 +119,17 @@ export interface Segment {
   readonly mark: boolean
 }
 
-const escape = (term: string) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+const escapeRegExp = (term: string) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 export const highlight = (text: string, words: ReadonlyArray<string>): ReadonlyArray<Segment> => {
   if (words.length === 0) return [{ text, mark: false }]
-  const pattern = new RegExp(`(${[...words].sort((a, b) => b.length - a.length).map(escape).join("|")})`, "gi")
+  const pattern = new RegExp(
+    `(${[...words]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeRegExp)
+      .join("|")})`,
+    "gi",
+  )
   return text
     .split(pattern)
     .filter((part) => part !== "")

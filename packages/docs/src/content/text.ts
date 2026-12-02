@@ -140,21 +140,17 @@ export const links = (document: Markdown.Document): ReadonlyArray<string> => {
     switch (node._tag) {
       case "Heading":
       case "Paragraph":
-        return inline(node.content)
-      case "List":
-        return node.items.forEach((item) => item.blocks.forEach(block))
-      case "Blockquote":
-      case "Island":
-        return node.blocks.forEach(block)
+        inline(node.content)
+        break
       case "Table":
         for (const row of [node.headerRow, ...node.bodyRows]) {
           for (const cell of row.cells) inline(cell.content)
         }
-        return
+        break
       default:
-        return
+        for (const child of nested(node)) block(child)
     }
   }
-  document.blocks.forEach(block)
+  for (const node of document.blocks) block(node)
   return found
 }

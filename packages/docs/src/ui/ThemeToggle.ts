@@ -55,5 +55,8 @@ export const ThemeToggle = Html.component({
       .attr("title", "Cycle colour scheme: auto, light, dark")
       .on("click", ThemeMessage.ClickedTheme())
       .onMount(ReadTheme().pipe(Mount.map((theme) => ThemeMessage.ReadStoredTheme({ theme }))))
-      .children(h.span.class("theme-label").children("Ink"), h.span.class("theme-value").children(theme)),
+      .children(
+        h.span.class("theme-label").children("Ink"),
+        h.span.class("theme-value").children(theme),
+      ),
 })

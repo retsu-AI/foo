@@ -1,6 +1,13 @@
 import { Schema } from "effect"
 import type { Markdown } from "effect/ui/html"
-import { type Section, sectionOrder, type Surface, surfaceOrder, Section as SectionSchema, Surface as SurfaceSchema } from "./surfaces.ts"
+import {
+  type Section,
+  Section as SectionSchema,
+  type Surface,
+  Surface as SurfaceSchema,
+  sectionOrder,
+  surfaceOrder,
+} from "./surfaces.ts"
 import { headingIds, links } from "./text.ts"
 import { ContentFrontmatter } from "./vocabulary.ts"
 
