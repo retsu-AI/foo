@@ -140,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.server.deletes.append((self.path, dict(self.headers)))
-        self.respond(200)
+        self.respond(self.server.delete_status)
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -185,6 +185,7 @@ class Production(unittest.TestCase):
         self.server.provider_accounts = []
         self.server.provider_headers = []
         self.server.deletes = []
+        self.server.delete_status = 200
         worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
 
@@ -942,6 +943,24 @@ class Production(unittest.TestCase):
         self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
         self.assertEqual([(path, headers.get("X-Peer"), headers.get("MCP-Session-Id")) for path, headers in self.server.deletes],
                          [("/session", "reloaded", "fixture-session")])
+
+    def test_tui_mcp_disable_and_reconnect_survive_a_failed_peer_shutdown(self):
+        web = {"id": "web", "revision": LEGACY, "transport": {"http": {"url": self.origin + "/session"}}}
+        self.config(mcp_servers=[web], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        self.server.delete_status = 500
+        for command, reply in (
+            ("/mcp reconnect web", "web: connected"), ("hello", "Reply to hello"),
+            ("/mcp reconnect web", "web: connected"), ("/mcp disable web", "web: disabled"), ("again", "Reply to again"),
+        ):
+            start = peer.mark()
+            peer.send(command + "\r")
+            peer.expect(reply, start=start)
+        self.assertEqual(len(self.server.deletes), 2)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
 
     def test_tui_config_after_thinking_and_a_model_switch(self):
         models = {"models": {"fixture": {}, "second": {}}}

@@ -471,6 +471,7 @@ pub const Session = struct {
     /// Applies `action` to the server `id` and returns its new state, or null for an unknown id.
     /// `reconnect` closes the peer and opens it now; a disabled server stays disabled. `disable`
     /// closes the peer and keeps its tools out of later runs; `enable` lets the next run open it.
+    /// A peer whose shutdown fails is gone all the same, so the action still completes.
     pub fn controlPeer(self: *Session, operation: io.Context, id: []const u8, action: PeerAction) io.Error!?PeerState {
         const slot = for (self.slots) |*slot| {
             if (std.mem.eql(u8, slot.server.id, id)) break slot;
@@ -480,11 +481,11 @@ pub const Session = struct {
                 slot.link = .closed;
             },
             .disable => {
-                try self.closeSlot(operation, slot);
+                try self.closeQuietly(operation, slot);
                 slot.link = .disabled;
             },
             .reconnect => if (slot.link != .disabled) {
-                try self.closeSlot(operation, slot);
+                try self.closeQuietly(operation, slot);
                 _ = self.connect(operation, slot) catch |err| switch (err) {
                     error.Cancelled, error.OutOfMemory => |e| return e,
                     else => {},
@@ -501,6 +502,13 @@ pub const Session = struct {
             failure = err;
         };
         if (failure) |err| return err;
+    }
+
+    fn closeQuietly(self: *Session, operation: io.Context, slot: *Slot) error{ Cancelled, OutOfMemory }!void {
+        self.closeSlot(operation, slot) catch |err| switch (err) {
+            error.Cancelled, error.OutOfMemory => |e| return e,
+            else => {},
+        };
     }
 
     fn closeSlot(self: *Session, operation: io.Context, slot: *Slot) io.Error!void {
