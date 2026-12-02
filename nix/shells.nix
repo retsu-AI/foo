@@ -12,7 +12,8 @@ let
     formatter
   ]
   ++ tools.workflow
-  ++ tools.nix;
+  ++ tools.nix
+  ++ tools.web;
   cacheEnvironment = ''
     export ZIG_GLOBAL_CACHE_DIR="''${ZIG_GLOBAL_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/zig}"
     export ZIG_LOCAL_CACHE_DIR="''${ZIG_LOCAL_CACHE_DIR:-$PWD/.zig-cache}"
