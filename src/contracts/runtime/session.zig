@@ -444,7 +444,8 @@ pub const Session = struct {
         }
         var set = mcp.RegistrySet.init(a, registries.items, settings.limits.catalog_bytes) catch |err| return mcpError(err);
         defer set.deinit();
-        if (set.declarations.len < locals.items.len + remote_aliases.items.len) return error.Unavailable;
+        if (set.declarations.len < locals.items.len + remote_aliases.items.len - self.excused(set.declarations, remote_aliases.items))
+            return error.Unavailable;
         turn.tools = set.interface();
         return (try self.app.engine.run(a, operation, turn, sink)).outcome;
     }
@@ -469,6 +470,24 @@ pub const Session = struct {
             disabled = true;
         }
         return disabled;
+    }
+
+    /// How many of `aliases` the open peers did not declare but a disabled server may supply.
+    /// Prefixes overlap: with `work` enabled, `onlyDisabled` keeps `mcp_work_docs_lookup` even
+    /// though only the disabled `work_docs` declares it.
+    fn excused(self: *const Session, declarations: []const foo.tool.Declaration, aliases: []const []const u8) usize {
+        var count: usize = 0;
+        for (aliases) |alias| {
+            for (declarations) |declaration| {
+                if (std.mem.eql(u8, declaration.spec.name, alias)) break;
+            } else for (self.slots) |slot| {
+                if (slot.link == .disabled and mcp.catalog.maySupplyAlias(slot.server.id, alias)) {
+                    count += 1;
+                    break;
+                }
+            }
+        }
+        return count;
     }
 
     /// Applies `action` to the server `id` and returns its new state, or null for an unknown id.

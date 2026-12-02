@@ -869,6 +869,29 @@ class Production(unittest.TestCase):
         self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
         self.assertEqual([path for path, _ in self.server.requests if path == "/modern"], [])
 
+    def test_tui_runs_without_an_alias_only_a_disabled_server_could_supply(self):
+        work, _ = self.stdio_config(self.directory / "work-started")
+        docs, _ = self.stdio_config(self.directory / "docs-started")
+        self.config(mcp_servers=[{**work, "id": "work"}, {**docs, "id": "work_docs"}],
+                    enabled_tools=["mcp_work_lookup", "mcp_work_docs_lookup"], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/mcp disable work_docs\r")
+        peer.expect("work_docs: disabled", start=start)
+        start = peer.mark()
+        peer.send("call mcp_work_lookup\r")
+        peer.expect("Completed  local/fixture", start=start)
+        self.assertEqual([item["function"]["name"] for item in self.provider_requests()[-1]["tools"]], ["mcp_work_lookup"])
+        self.assertFalse((self.directory / "docs-started").exists())
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.config(mcp_servers=[{**work, "id": "work"}, {**docs, "id": "work_docs"}],
+                    enabled_tools=["mcp_work_lookup", "mcp_work_docs_nope"], permissions="allow")
+        missing = self.execute("run", "--prompt", "hello")
+        self.assertEqual((missing.returncode, missing.stderr), (6, b"foo: Unavailable\n"))
+
     def test_tui_reload_reads_the_files_again_and_keeps_the_switched_model(self):
         marker = self.directory / "stdio-started"
         server, _ = self.stdio_config(marker)
