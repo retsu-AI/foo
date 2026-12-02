@@ -253,6 +253,7 @@ export const Palette = Html.component({
                             .attr("role", "option")
                             .attr("aria-selected", `${index === model.selected}`)
                             .attr("href", hit.entry.url)
+                            .on("click", PaletteMessage.Closed())
                             .attr("data-surface", hit.entry.surface)
                             .children(
                               h.span
