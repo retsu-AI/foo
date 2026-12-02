@@ -178,10 +178,111 @@ pub fn failure(err: foo.io.Error) foo.events.Outcome {
     } };
 }
 
-pub const Writer = struct {
+/// Where an OAuth flow sends the text the user acts on: a URL to open, or a device code.
+pub const Notices = struct {
+    context: *anyopaque,
+    show_fn: *const fn (*anyopaque, foo.io.Context, []const u8) foo.io.Error!void,
+
+    pub fn show(self: Notices, operation: foo.io.Context, bytes: []const u8) foo.io.Error!void {
+        try operation.check();
+        return self.show_fn(self.context, operation, bytes);
+    }
+};
+
+/// Runs a provider's OAuth flow and stores the result. Null when stored, else the sentence.
+pub const OAuth = struct {
+    context: *anyopaque,
+    run_fn: *const fn (*anyopaque, std.mem.Allocator, foo.io.Context, []const u8, Notices) foo.io.Error!?[]const u8,
+};
+
+/// An OAuth login off the render loop, as `Run` is for a prompt. The UI drains `queue` into host
+/// text and reads `result` once `done` is set.
+pub const Login = struct {
+    cancellation: foo.io.Cancellation = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    future: std.Io.Future(void) = undefined,
     queue: std.Io.Queue([]const u8) = undefined,
-    buffer: [1][]const u8 = undefined,
-    status: std.atomic.Value(enum(u8) { idle, pending, failed }) = .init(.idle),
+    buffer: [4][]const u8 = undefined,
+    provider: [256]u8 = undefined,
+    provider_len: usize,
+    result: enum { stored, cancelled, failed } = .failed,
+    message: [1024]u8 = undefined,
+    message_len: usize = 0,
+
+    pub fn start(a: std.mem.Allocator, operation: foo.io.Context, flow: OAuth, provider: []const u8) foo.io.Error!*Login {
+        if (provider.len > 256) return error.InvalidInput;
+        const self = try a.create(Login);
+        errdefer a.destroy(self);
+        self.* = .{ .provider_len = provider.len };
+        @memcpy(self.provider[0..provider.len], provider);
+        self.queue = .init(&self.buffer);
+        var context = operation;
+        context.cancellation = &self.cancellation;
+        self.future = operation.io.concurrent(work, .{ self, flow, context }) catch return error.Unavailable;
+        return self;
+    }
+
+    pub fn name(self: *const Login) []const u8 {
+        return self.provider[0..self.provider_len];
+    }
+
+    pub fn sentence(self: *const Login) []const u8 {
+        return self.message[0..self.message_len];
+    }
+
+    pub fn end(self: *Login, a: std.mem.Allocator, io: std.Io) void {
+        self.queue.close(io);
+        if (self.done.load(.acquire)) {
+            self.future.await(io);
+        } else {
+            self.cancellation.request();
+            self.future.cancel(io);
+        }
+        while (true) {
+            var notice: []const u8 = undefined;
+            const count = self.queue.getUncancelable(io, (&notice)[0..1], 0) catch break;
+            if (count == 0) break;
+            shared_allocator.free(notice);
+        }
+        a.destroy(self);
+    }
+
+    fn work(self: *Login, flow: OAuth, operation: foo.io.Context) void {
+        defer self.done.store(true, .release);
+        var arena = std.heap.ArenaAllocator.init(shared_allocator);
+        defer arena.deinit();
+        const outcome = flow.run_fn(flow.context, arena.allocator(), operation, self.name(), .{ .context = self, .show_fn = show });
+        const message: []const u8 = if (outcome) |failed| failed orelse {
+            self.result = .stored;
+            return;
+        } else |err| switch (err) {
+            error.Cancelled => {
+                self.result = .cancelled;
+                return;
+            },
+            else => @errorName(err),
+        };
+        self.message_len = @min(message.len, self.message.len);
+        @memcpy(self.message[0..self.message_len], message[0..self.message_len]);
+    }
+
+    fn show(context: *anyopaque, operation: foo.io.Context, bytes: []const u8) foo.io.Error!void {
+        const self: *Login = @ptrCast(@alignCast(context));
+        const copy = try shared_allocator.dupe(u8, bytes);
+        self.queue.putOne(operation.io, copy) catch {
+            shared_allocator.free(copy);
+            return error.Cancelled;
+        };
+    }
+};
+
+pub const Writer = struct {
+    queue: std.Io.Queue(Write) = undefined,
+    buffer: [1]Write = undefined,
+    /// `rejected`: the terminal did not take the last clipboard write. The frames still work.
+    status: std.atomic.Value(enum(u8) { idle, pending, failed, rejected }) = .init(.idle),
+
+    const Write = struct { bytes: []const u8, clipboard: bool };
 
     pub fn start(self: *Writer, io: std.Io, native: *terminal.Terminal) foo.io.Error!std.Io.Future(void) {
         self.queue = .init(&self.buffer);
@@ -189,14 +290,27 @@ pub const Writer = struct {
     }
 
     pub fn send(self: *Writer, io: std.Io, bytes: []const u8) void {
+        self.put(io, .{ .bytes = bytes, .clipboard = false });
+    }
+
+    pub fn sendClipboard(self: *Writer, io: std.Io, bytes: []const u8) void {
+        self.put(io, .{ .bytes = bytes, .clipboard = true });
+    }
+
+    fn put(self: *Writer, io: std.Io, write: Write) void {
         self.status.store(.pending, .release);
-        self.queue.putOneUncancelable(io, bytes) catch unreachable;
+        self.queue.putOneUncancelable(io, write) catch unreachable;
     }
 
     fn work(self: *Writer, io: std.Io, native: *terminal.Terminal) void {
         while (true) {
-            const frame = self.queue.getOne(io) catch return;
-            native.write(frame) catch {
+            const write = self.queue.getOne(io) catch return;
+            native.write(write.bytes) catch {
+                // CAN ends the cut-off sequence so the terminal draws the next frame.
+                if (write.clipboard) if (native.write("\x18")) {
+                    self.status.store(.rejected, .release);
+                    continue;
+                } else |_| {};
                 self.status.store(.failed, .release);
                 return;
             };

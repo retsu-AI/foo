@@ -1002,3 +1002,62 @@ test "xAI and OpenCode send the stored key to their Responses routes and OpenCod
     _ = try run.stream(&adapter, request);
     try equal(null, wire.header("x-opencode-session"));
 }
+
+test "a typed reasoning level is written in each family's own field and overrides options" {
+    for (profiles) |profile| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var wire: Wire = .{ .allocator = allocator, .body = profile.body };
+        var adapter: providers.Adapter = .{ .transport = wire.transport() };
+        var run: Run = .{ .allocator = allocator };
+        var request = requestFor(profile.family, profile.url);
+        request.model.options_json = switch (profile.family) {
+            .openai_responses => "{\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}}",
+            .openai_chat => "{\"reasoning_effort\":\"low\"}",
+            .anthropic_messages => "{\"output_config\":{\"effort\":\"low\"},\"thinking\":{\"type\":\"adaptive\"}}",
+        };
+        request.model.reasoning = .high;
+        _ = try run.stream(&adapter, request);
+        var sent = try parse(allocator, wire.request_body);
+        switch (profile.family) {
+            .openai_responses => {
+                const reasoning = try member(sent, "reasoning");
+                try expect(is(reasoning, "effort", "high"));
+                try expect(is(reasoning, "summary", "auto"));
+            },
+            .openai_chat => try expect(is(sent, "reasoning_effort", "high")),
+            .anthropic_messages => {
+                try expect(is(try member(sent, "output_config"), "effort", "high"));
+                try expect(is(try member(sent, "thinking"), "type", "adaptive"));
+            },
+        }
+
+        request.model.reasoning = .none;
+        _ = try run.stream(&adapter, request);
+        sent = try parse(allocator, wire.request_body);
+        switch (profile.family) {
+            .openai_responses => try expect(is(try member(sent, "reasoning"), "effort", "none")),
+            .openai_chat => try expect(is(sent, "reasoning_effort", "none")),
+            .anthropic_messages => {
+                try expect(is(try member(sent, "thinking"), "type", "disabled"));
+                try expect(!sent.object.contains("output_config"));
+            },
+        }
+
+        request.model.options_json = "{}";
+        for ([_]config.Reasoning{ .minimal, .xhigh }) |level| {
+            request.model.reasoning = level;
+            if (profile.family == .anthropic_messages) {
+                const calls = wire.calls;
+                try std.testing.expectError(error.Rejected, run.stream(&adapter, request));
+                try equal(calls, wire.calls);
+            } else {
+                _ = try run.stream(&adapter, request);
+                sent = try parse(allocator, wire.request_body);
+                const field = if (profile.family == .openai_chat) sent else try member(sent, "reasoning");
+                try expect(is(field, if (profile.family == .openai_chat) "reasoning_effort" else "effort", @tagName(level)));
+            }
+        }
+    }
+}

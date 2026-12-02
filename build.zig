@@ -112,6 +112,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const install_exe = b.addInstallArtifact(exe, .{});
+        integration.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
         if (native.guardian_install) |guardian| install_exe.step.dependOn(&guardian.step);
         b.getInstallStep().dependOn(&install_exe.step);
 
@@ -158,6 +159,7 @@ pub fn build(b: *std.Build) void {
     cli_suite.dependOn(cli_unit);
     const tui_tests = pythonSuite(b, "tests/tui/run.py", optimize);
     tui_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tui })).step);
+    tui_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = terminal })).step);
     const modules = [_]struct { name: []const u8, step: *std.Build.Step }{
         .{ .name = "contracts", .step = &run_tests.step },
         .{ .name = "transport", .step = transport_test },

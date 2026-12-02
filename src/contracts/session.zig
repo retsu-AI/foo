@@ -3,6 +3,7 @@ const io = @import("io.zig");
 const events = @import("events.zig");
 const provider = @import("provider.zig");
 const tool = @import("tool.zig");
+const config = @import("config.zig");
 
 pub const format_version: u32 = 2;
 pub const NestedTool = struct {
@@ -22,6 +23,8 @@ pub const Record = union(enum) {
     finished: events.Outcome,
     /// A model switch between runs. The last one is the recovered selection.
     model: ModelSelection,
+    /// A reasoning level set between runs. The last one is the recovered level.
+    reasoning: config.Reasoning,
 };
 pub const Error = io.Error || error{ CommitFailed, CorruptHistory, UnsupportedVersion, WriterBusy };
 pub const Recovery = struct {
@@ -33,6 +36,8 @@ pub const Recovery = struct {
     interrupted: bool,
     /// The last committed model record, if any.
     model: ?ModelSelection = null,
+    /// The last committed reasoning record, if any.
+    reasoning: ?config.Reasoning = null,
 };
 pub const Store = struct {
     context: *anyopaque,

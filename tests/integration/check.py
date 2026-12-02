@@ -138,20 +138,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.respond(405)
 
+    def do_DELETE(self):
+        self.server.deletes.append((self.path, dict(self.headers)))
+        self.respond(self.server.delete_status)
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, request))
         if self.path == "/chat/completions":
             self.server.provider_authorizations.append(self.headers.get("Authorization"))
             self.server.provider_accounts.append(self.headers.get("chatgpt-account-id"))
+            self.server.provider_headers.append(dict(self.headers))
             self.respond(200, chat_reply(request), "text/event-stream")
-        elif self.path in ("/mcp", "/modern") and "id" in request:
+        elif self.path in ("/mcp", "/modern", "/session") and "id" in request:
             modern = self.path == "/modern"
             if modern:
                 assert self.headers["Mcp-Method"] == request["method"]
                 assert self.headers["MCP-Protocol-Version"] == MODERN
-            self.respond(200, json.dumps(mcp_reply(request, modern)).encode())
-        elif self.path == "/mcp" and request["method"] == "notifications/initialized":
+            body = json.dumps(mcp_reply(request, modern)).encode()
+            if self.path == "/session" and request["method"] == "initialize":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("MCP-Session-Id", "fixture-session")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.respond(200, body)
+        elif self.path in ("/mcp", "/session") and request["method"] == "notifications/initialized":
             self.respond(202)
         else:
             self.respond(404)
@@ -169,6 +183,9 @@ class Production(unittest.TestCase):
         self.server.requests = []
         self.server.provider_authorizations = []
         self.server.provider_accounts = []
+        self.server.provider_headers = []
+        self.server.deletes = []
+        self.server.delete_status = 200
         worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
 
@@ -812,6 +829,211 @@ class Production(unittest.TestCase):
         methods = [req["method"] for path, req in self.server.requests if path == "/modern"]
         self.assertEqual(methods.count("tools/call"), 1, methods)
 
+    def test_tui_mcp_lists_peer_states_and_disables_a_server(self):
+        marker = self.directory / "stdio-started"
+        server, _ = self.stdio_config(marker)
+        web = {"id": "web", "revision": MODERN, "transport": {"http": {"url": self.origin + "/modern"}}}
+        self.config(mcp_servers=[server, web], enabled_tools=["mcp_pipe_lookup"], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        peer.send("/mcp\r")
+        screen = "\n".join(peer.expect_visible("web   http   not connected"))
+        self.assertIn("pipe  stdio  not connected", screen)
+        self.assertFalse(marker.exists())
+
+        start = peer.mark()
+        peer.send("call mcp_pipe_lookup\r")
+        peer.expect("Completed  local/fixture", start=start)
+        peer.send("/mcp\r")
+        screen = "\n".join(peer.expect_visible("pipe  stdio  connected"))
+        self.assertIn("web   http   not connected", screen)
+
+        start = peer.mark()
+        peer.send("/mcp disable pipe\r")
+        peer.expect("pipe: disabled", start=start)
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        peer.expect("Completed  local/fixture", start=start)
+        self.assertEqual(self.provider_requests()[-1].get("tools", []), [])
+        start = peer.mark()
+        peer.send("/mcp enable pipe\r")
+        peer.expect("pipe: not connected", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect pipe\r")
+        peer.expect("pipe: connected", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect nope\r")
+        peer.expect("unknown MCP server nope", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual([path for path, _ in self.server.requests if path == "/modern"], [])
+
+    def test_tui_runs_without_an_alias_only_a_disabled_server_could_supply(self):
+        work, _ = self.stdio_config(self.directory / "work-started")
+        docs, _ = self.stdio_config(self.directory / "docs-started")
+        self.config(mcp_servers=[{**work, "id": "work"}, {**docs, "id": "work_docs"}],
+                    enabled_tools=["mcp_work_lookup", "mcp_work_docs_lookup"], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/mcp disable work_docs\r")
+        peer.expect("work_docs: disabled", start=start)
+        start = peer.mark()
+        peer.send("call mcp_work_lookup\r")
+        peer.expect("Completed  local/fixture", start=start)
+        self.assertEqual([item["function"]["name"] for item in self.provider_requests()[-1]["tools"]], ["mcp_work_lookup"])
+        self.assertFalse((self.directory / "docs-started").exists())
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.config(mcp_servers=[{**work, "id": "work"}, {**docs, "id": "work_docs"}],
+                    enabled_tools=["mcp_work_lookup", "mcp_work_docs_nope"], permissions="allow")
+        missing = self.execute("run", "--prompt", "hello")
+        self.assertEqual((missing.returncode, missing.stderr), (6, b"foo: Unavailable\n"))
+
+    def test_tui_reload_reads_the_files_again_and_keeps_the_switched_model(self):
+        marker = self.directory / "stdio-started"
+        server, _ = self.stdio_config(marker)
+        models = {"models": {"fixture": {}, "second": {}}}
+        self.config(mcp_servers=[server], enabled_tools=["mcp_pipe_lookup"], permissions="allow", provider=models)
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        start = peer.mark()
+        peer.send("/model local/second\r")
+        peer.expect("model: local/second", start=start)
+        start = peer.mark()
+        peer.send("call mcp_pipe_lookup\r")
+        peer.expect("Completed  local/second", start=start)
+        peer.send("/mcp\r")
+        peer.expect_visible("pipe  stdio  connected")
+        start = peer.mark()
+        peer.send("/thinking high\r")
+        peer.expect("thinking set to high", start=start)
+
+        self.config(mcp_servers=[server], enabled_tools=[], permissions="allow",
+                    provider={**models, "headers": [{"name": "X-Reloaded", "value": "yes"}]},
+                    tui={"keys": {"quit": "ctrl+q"}})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        peer.send("/mcp\r")
+        peer.expect_visible("pipe  stdio  not connected")
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        peer.expect_visible("Completed  local/second")
+        request = self.provider_requests()[-1]
+        self.assertEqual((request["model"], request.get("tools", [])), ("second", []))
+        self.assertEqual(request.get("reasoning_effort"), "high")
+        self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
+
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(session={"directory": str(journal)}, provider=models)
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("the session directory changed. Restart foo to use it", start=start)
+        self.profile.write_text("{", encoding="utf-8")
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("config invalid_json from file", start=start)
+        start = peer.mark()
+        peer.send("again\r")
+        peer.expect("Reply to again", start=start)
+        self.assertEqual(self.provider_requests()[-1]["model"], "second")
+        self.assertEqual(self.server.provider_headers[-1].get("X-Reloaded"), "yes")
+        peer.send(b"\x11")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+    def test_tui_reload_refuses_new_journal_limits(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(session={"directory": str(journal)})
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        self.config(session={"directory": str(journal), "limits": {"max_record_bytes": 4096}})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("the session limits changed. Restart foo to use them", start=start)
+        start = peer.mark()
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        # Wait for the run to end, or the next /reload is refused as busy.
+        peer.expect("Completed  local/fixture", start=start)
+        self.config(session={"directory": str(journal)})
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+    def test_tui_quit_after_reload_closes_the_http_peer_with_reloaded_headers(self):
+        web = {"id": "web", "revision": LEGACY, "transport": {"http": {"url": self.origin + "/session",
+               "headers": [{"name": "X-Peer", "value": "first"}]}}}
+        self.config(mcp_servers=[web], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        web["transport"]["http"]["headers"] = [{"name": "X-Peer", "value": "reloaded"}]
+        self.config(mcp_servers=[web], permissions="allow")
+        start = peer.mark()
+        peer.send("/reload\r")
+        peer.expect("configuration reloaded", start=start)
+        start = peer.mark()
+        peer.send("/mcp reconnect web\r")
+        peer.expect("web: connected", start=start)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        self.assertEqual([(path, headers.get("X-Peer"), headers.get("MCP-Session-Id")) for path, headers in self.server.deletes],
+                         [("/session", "reloaded", "fixture-session")])
+
+    def test_tui_mcp_disable_and_reconnect_survive_a_failed_peer_shutdown(self):
+        web = {"id": "web", "revision": LEGACY, "transport": {"http": {"url": self.origin + "/session"}}}
+        self.config(mcp_servers=[web], permissions="allow")
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        self.server.delete_status = 500
+        for command, reply in (
+            ("/mcp reconnect web", "web: connected"), ("hello", "Reply to hello"),
+            ("/mcp reconnect web", "web: connected"), ("/mcp disable web", "web: disabled"), ("again", "Reply to again"),
+        ):
+            start = peer.mark()
+            peer.send(command + "\r")
+            peer.expect(reply, start=start)
+        self.assertEqual(len(self.server.deletes), 2)
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
+    def test_tui_config_after_thinking_and_a_model_switch(self):
+        models = {"models": {"fixture": {}, "second": {}}}
+        self.config(provider=models)
+        peer = TerminalPeer(self.argv("tui"), 100, 14, self.env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        for command, reply in (("/thinking low", "thinking set to low"), ("/model local/second", "model: local/second")):
+            start = peer.mark()
+            peer.send(command + "\r")
+            peer.expect(reply, start=start)
+        # `/config` reads the provenance list a switch used to free; the pane shows only its tail.
+        start = peer.mark()
+        peer.send("/config\r")
+        peer.expect('"prompt_files"', start=start)
+        start = peer.mark()
+        peer.send("/thinking high\r")
+        peer.expect("thinking set to high", start=start)
+        start = peer.mark()
+        peer.send("/config\r")
+        peer.send("hello\r")
+        peer.expect("Reply to hello", start=start)
+        self.assertEqual(self.provider_requests()[-1].get("reasoning_effort"), "high")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+
     def test_tui_journals_the_launch_model_so_resume_keeps_the_provider(self):
         journal = self.directory / "journal"
         journal.mkdir(mode=0o700)
@@ -838,6 +1060,42 @@ class Production(unittest.TestCase):
         refused = self.execute("run", "--resume", "--prompt", "which")
         self.assertEqual((refused.returncode, refused.stdout), (2, b""))
         self.assertEqual(refused.stderr, b"foo: missing or invalid credential in environment variable OTHER_KEY. Set OTHER_KEY\n")
+
+    def test_resume_checks_thinking_against_the_restored_model(self):
+        journal = self.directory / "journal"
+        journal.mkdir(mode=0o700)
+        self.config(
+            session={"directory": str(journal)},
+            providers={
+                "local": {"family": "openai_chat", "base_url": self.origin, "models": {"fixture": {}}},
+                "claude": {"family": "anthropic_messages", "base_url": self.origin, "credential": {"environment": "CLAUDE_KEY"}, "models": {"c": {}}},
+            },
+            model="claude/c",
+        )
+        env = {**self.env, "CLAUDE_KEY": "claude-secret"}
+        refusal = b"anthropic_messages does not take thinking level xhigh; use one of none, low, medium, high, max"
+        fresh = self.invoke("run", "--thinking", "xhigh", "--prompt", "x", "--config", self.profile, env=env)
+        self.assertEqual((fresh.returncode, fresh.stdout), (2, b""))
+        self.assertIn(refusal, fresh.stderr)
+        first = self.invoke("run", "--model", "local/fixture", "--prompt", "which", "--config", self.profile, env=env)
+        self.assertEqual((first.returncode, first.stdout), (0, b"Reply to which\n"), first.stderr)
+        resumed = self.invoke("run", "--resume", "--thinking", "xhigh", "--prompt", "again", "--config", self.profile, env=env)
+        self.assertEqual((resumed.returncode, resumed.stdout), (0, b"Reply to again\n"), resumed.stderr)
+        request = self.provider_requests()[-1]
+        self.assertEqual((request["model"], request.get("reasoning_effort")), ("fixture", "xhigh"))
+        peer = TerminalPeer(self.argv("tui", "--resume", "--thinking", "xhigh"), 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  local/fixture")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        peer = TerminalPeer(self.argv("tui", "--resume", "--model", "claude/c", "--thinking", "high"), 100, 14, env, cwd=self.directory)
+        self.addCleanup(peer.close)
+        peer.expect("Ready  claude/c")
+        peer.send(b"\x04")
+        self.assertEqual(peer.wait(), 0, peer.capture()[-800:])
+        refused = self.invoke("run", "--resume", "--thinking", "xhigh", "--prompt", "again", "--config", self.profile, env=env)
+        self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+        self.assertIn(refusal, refused.stderr)
 
     def test_tui_resume_needs_no_configured_model(self):
         journal = self.directory / "journal"

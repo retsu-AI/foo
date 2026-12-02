@@ -264,7 +264,7 @@ fn mergeSimple(self: *Self, comptime T: type, target: *T, value: Value, prefix: 
 }
 
 pub fn apply(self: *Self, value: Value) Error!void {
-    const obj = try self.object(value, "", &.{ "$schema", "version", "providers", "model", "cwd", "system_prompt", "enabled_tools", "mcp_servers", "limits", "retry_attempts", "files_backend", "process_backend", "permissions", "process", "session", "tui", "custom_tools" });
+    const obj = try self.object(value, "", &.{ "$schema", "version", "providers", "model", "cwd", "system_prompt", "enabled_tools", "mcp_servers", "limits", "retry_attempts", "files_backend", "process_backend", "permissions", "process", "session", "tui", "custom_tools", "thinking" });
     if (obj.get("$schema")) |v| _ = try self.string(v, "$schema", false);
     if (obj.get("version")) |v| {
         if (try self.integer(u32, v, "version", true) != 1) {
@@ -274,6 +274,7 @@ pub fn apply(self: *Self, value: Value) Error!void {
     }
     if (obj.get("providers")) |v| try self.catalog.apply(self, v);
     if (obj.get("model")) |v| try self.catalog.select(self, v);
+    if (obj.get("thinking")) |v| try self.catalog.setThinking(self, v);
     if (obj.get("cwd")) |v| {
         self.settings.runtime.cwd = try self.path(try self.string(v, "cwd", false), "cwd");
         try self.mark("cwd");

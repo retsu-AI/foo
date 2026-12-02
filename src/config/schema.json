@@ -26,6 +26,10 @@
       "pattern": "^[^/]+/[^\\u0000-\\u001f\\u007f]",
       "not": {"pattern": "[\\u0000-\\u001f\\u007f]"}
     },
+    "thinking": {
+      "description": "Reasoning level for the selected model. foo writes it in the API family's own request field and it replaces any reasoning field in options. anthropic_messages takes none, low, medium, high, and max.",
+      "allOf": [{"$ref": "#/definitions/reasoningEffort"}]
+    },
     "cwd": {
       "description": "Working directory. Relative paths resolve from the directory containing this file. The invocation directory supplies the default.",
       "allOf": [{"$ref": "#/definitions/nonemptyString"}]
@@ -348,6 +352,10 @@
           "description": "Maximum output tokens requested from the model.",
           "allOf": [{"$ref": "#/definitions/positiveUint32"}],
           "default": 4096
+        },
+        "thinking": {
+          "description": "Reasoning level for this model. Overrides the top-level thinking.",
+          "allOf": [{"$ref": "#/definitions/reasoningEffort"}]
         }
       }
     },

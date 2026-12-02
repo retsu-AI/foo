@@ -57,6 +57,7 @@ const Flag = enum {
     @"--endpoint",
     @"--provider",
     @"--family",
+    @"--thinking",
     @"--credential-env",
     @"--cwd",
     @"--prompt",
@@ -153,6 +154,10 @@ pub fn parseWithDiscovery(
                 foo.config.Family,
                 try value(argv, &offset, config.max_config_bytes),
             ) orelse return error.InvalidArguments,
+            .@"--thinking" => input.model_patch.thinking = .{ .level = std.meta.stringToEnum(
+                foo.config.Reasoning,
+                try value(argv, &offset, config.max_config_bytes),
+            ) orelse return error.InvalidArguments },
             .@"--credential-env" => input.model_patch.credential_env = try value(argv, &offset, config.max_config_bytes),
             .@"--cwd" => cwd_override = try value(argv, &offset, config.max_config_bytes),
         }
@@ -166,6 +171,7 @@ pub fn parseWithDiscovery(
     // `foo models` lists providers without a selection; a resume takes its selection from the
     // journal's model record, so the launch resolves without one until `cli.models.prepare` reads it.
     input.model_optional = mode == .models or session == .@"resume";
+    input.defer_reasoning_check = session == .@"resume" and input.model_patch.selection == null and input.model_patch.provider == null;
     if (cwd_override) |path| {
         const patch_json = try std.json.Stringify.valueAlloc(a, .{ .cwd = path }, .{});
         if (patch_json.len > config.max_config_bytes) return error.LimitExceeded;
@@ -379,4 +385,10 @@ test "a listing or a resume resolves without a selected model" {
         &.{"tui"},
         &.{ "config", "show" },
     }) |argv| try std.testing.expect(!(try parse(a, argv, "/cwd", null)).config.model_optional);
+    try std.testing.expect((try parse(a, &.{ "tui", "--resume" }, "/cwd", null)).config.defer_reasoning_check);
+    for ([_][]const []const u8{
+        &.{ "tui", "--resume", "--model", "local/fixture" },
+        &.{ "tui", "--resume", "--provider", "local" },
+        &.{"tui"},
+    }) |argv| try std.testing.expect(!(try parse(a, argv, "/cwd", null)).config.defer_reasoning_check);
 }

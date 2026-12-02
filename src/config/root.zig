@@ -35,7 +35,12 @@ pub const ModelPatch = struct {
     endpoint: ?[]const u8 = null,
     family: ?cfg.Family = null,
     credential_env: ?[]const u8 = null,
+    /// `--thinking`, or a level the TUI carries, which overrides the configured `thinking`.
+    thinking: ?Thinking = null,
 };
+/// A chosen reasoning level and where it was chosen, for provenance: `--thinking`, `/thinking`, or
+/// `journal`.
+pub const Thinking = struct { level: cfg.Reasoning, location: []const u8 = "--thinking" };
 /// Lets the resolver ask whether a provider has a credential without importing auth. It is
 /// consulted only when nothing selects a model. An error ends resolution; the caller reports it.
 pub const Readiness = struct {
@@ -51,6 +56,10 @@ pub const Input = struct {
     /// `foo models` lists providers whether or not anything selects a model. With this set,
     /// a missing selection leaves `runtime.model` empty and `selected` blank instead of failing.
     model_optional: bool = false,
+    /// A resume without `--model` or `--provider` runs the journal's model, not the configured
+    /// one, so the launch resolution accepts a reasoning level the configured model's family does
+    /// not take; `cli.models.prepare` clears this and checks the model the session runs.
+    defer_reasoning_check: bool = false,
 };
 pub const Process = struct {
     file_bytes: usize = 8 * 1024 * 1024,
@@ -267,6 +276,7 @@ const ModelObject = struct {
                 .options_json = model.options_json,
                 .max_output_tokens = model.max_output_tokens,
                 .endpoint = model.endpoint,
+                .thinking = model.reasoning,
             });
         }
         try json.endObject();

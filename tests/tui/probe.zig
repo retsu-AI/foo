@@ -13,6 +13,13 @@ pub fn main(init: std.process.Init) !void {
     var models: Models = .{ .allocator = init.gpa };
     defer models.deinit();
     var logins: Logins = .{};
+    var login: LoginFixture = .{
+        .marker = init.environ_map.get("FOO_TUI_TEST_KEY_FILE"),
+        .release = init.environ_map.get("FOO_TUI_TEST_LOGIN_RELEASE"),
+    };
+    var thinking: Thinking = .{ .models = &models };
+    var servers: Servers = .{};
+    var reloads: Reloads = .{};
     const cancellation: foo.io.Cancellation = .{};
     var clock = init.io;
     const context: foo.io.Context = .{
@@ -39,6 +46,10 @@ pub fn main(init: std.process.Init) !void {
         .models = models.interface(),
         .config = .{ .context = &fixture, .json_fn = configJson },
         .auth = logins.interface(),
+        .login = login.interface(),
+        .thinking = thinking.interface(),
+        .mcp = servers.interface(),
+        .reload = reloads.interface(),
     };
     while (arguments.next()) |argument| {
         if (std.mem.eql(u8, argument, "--keys")) {
@@ -50,6 +61,8 @@ pub fn main(init: std.process.Init) !void {
             options.no_color = true;
         } else if (std.mem.eql(u8, argument, "--small-budget")) {
             options.input.settings.limits.transcript_bytes = 1024;
+        } else if (std.mem.eql(u8, argument, "--anthropic")) {
+            options.input.settings.model.family = .anthropic_messages;
         } else if (std.mem.eql(u8, argument, "--no-models")) {
             options.models = null;
         } else if (std.mem.eql(u8, argument, "--many-models")) {
@@ -62,13 +75,28 @@ pub fn main(init: std.process.Init) !void {
             models.none_ready = true;
         } else if (std.mem.eql(u8, argument, "--no-config")) {
             options.config = null;
+        } else if (std.mem.eql(u8, argument, "--no-reload")) {
+            options.reload = null;
+        } else if (std.mem.eql(u8, argument, "--reload-fails")) {
+            reloads.fails = true;
+        } else if (std.mem.eql(u8, argument, "--no-mcp")) {
+            options.mcp = null;
+        } else if (std.mem.eql(u8, argument, "--no-mcp-servers")) {
+            servers.none = true;
         } else if (std.mem.eql(u8, argument, "--no-auth")) {
             options.auth = null;
+        } else if (std.mem.eql(u8, argument, "--no-login")) {
+            options.login = null;
+        } else if (std.mem.eql(u8, argument, "--no-thinking")) {
+            options.thinking = null;
+        } else if (std.mem.eql(u8, argument, "--thinking-journal-fails")) {
+            thinking.fail = true;
         } else if (std.mem.eql(u8, argument, "--long-login")) {
             logins.stored[logins.count] = .{ .provider = &long_provider, .method = .api_key, .detail = "no expiry" };
             logins.count += 1;
         } else return error.InvalidArgument;
     }
+    models.current = options.input.settings.model;
     const outcome = tui.run(init.gpa, context, options) catch |err| switch (err) {
         error.Cancelled => std.process.exit(130),
         error.LimitExceeded => std.process.exit(2),
@@ -185,6 +213,10 @@ const Fixture = struct {
             };
             return finish(a, operation, sink, try std.fmt.allocPrint(a, "model: {s} at {s}, {d} replay blocks", .{ request.model.id, request.model.endpoint, replay_count }));
         }
+        if (std.mem.eql(u8, prompt, "level")) {
+            const level = if (request.model.reasoning) |value| @tagName(value) else "unset";
+            return finish(a, operation, sink, try std.fmt.allocPrint(a, "level: {s} on {s}", .{ level, request.model.id }));
+        }
         if (std.mem.eql(u8, prompt, "replay")) {
             const blocks = try a.dupe(foo.provider.Block, &.{
                 .{ .text = "replayed" },
@@ -250,6 +282,8 @@ const Models = struct {
     unwritable: bool = false,
     none_ready: bool = false,
     selects: usize = 0,
+    /// The model of the last switch, which `/thinking` changes as the host does.
+    current: foo.config.Model = undefined,
 
     const catalog = [_]tui.Choice{
         .{ .provider = "fixture", .id = "fixture", .name = "Fixture model", .context = "200K" },
@@ -316,12 +350,14 @@ const Models = struct {
             if (!std.mem.eql(u8, choice.provider, provider) or !std.mem.eql(u8, choice.id, id)) continue;
             const owned_provider = try a.dupe(u8, provider);
             const owned_id = try a.dupe(u8, id);
+            self.current = .{
+                .family = if (std.mem.eql(u8, provider, "other")) .anthropic_messages else .openai_responses,
+                .endpoint = try std.fmt.allocPrint(a, "https://{s}.invalid", .{provider}),
+                .id = owned_id,
+                .reasoning = self.current.reasoning,
+            };
             return .{ .model = .{
-                .model = .{
-                    .family = if (std.mem.eql(u8, provider, "other")) .anthropic_messages else .openai_responses,
-                    .endpoint = try std.fmt.allocPrint(a, "https://{s}.invalid", .{provider}),
-                    .id = owned_id,
-                },
+                .model = self.current,
                 .provider = owned_provider,
                 .id = owned_id,
             } };
@@ -379,3 +415,133 @@ const Logins = struct {
 };
 
 const long_provider: [300]u8 = @splat('x');
+
+/// A scripted `tui.LoginHost`: `fixture` takes an API key, which goes to `marker` so a test can
+/// check the bytes arrived; `locked` cannot be stored. `oauth` shows a URL, then logs in once the
+/// `release` file exists (or after a short timer without one) unless cancelled first; `denied`
+/// shows a device code and fails.
+const LoginFixture = struct {
+    marker: ?[]const u8,
+    release: ?[]const u8,
+    message: [300]u8 = undefined,
+
+    fn interface(self: *LoginFixture) tui.LoginHost {
+        return .{ .context = self, .providers_fn = providers, .plan_fn = plan, .put_key_fn = putKey, .oauth_fn = oauth };
+    }
+
+    fn providers(_: *anyopaque, operation: foo.io.Context) foo.io.Error![]const u8 {
+        try operation.check();
+        return "PROVIDER  LOGIN\nfixture   api-key\nlocked    api-key";
+    }
+
+    fn plan(raw: *anyopaque, operation: foo.io.Context, provider: []const u8) foo.io.Error!tui.LoginPlan {
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (std.mem.eql(u8, provider, "fixture") or std.mem.eql(u8, provider, "locked")) return .api_key;
+        if (std.mem.eql(u8, provider, "oauth") or std.mem.eql(u8, provider, "denied")) return .oauth;
+        return .{ .failed = std.fmt.bufPrint(&self.message, "unknown provider {s}. Run /login to list providers", .{provider}) catch "unknown provider" };
+    }
+
+    fn putKey(raw: *anyopaque, operation: foo.io.Context, provider: []const u8, key: []const u8) foo.io.Error!?[]const u8 {
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (std.mem.eql(u8, provider, "locked")) return "cannot use authentication store in /fixture: UnsafeStore";
+        const path = self.marker orelse return null;
+        std.Io.Dir.cwd().writeFile(operation.io, .{ .sub_path = path, .data = key }) catch return error.IoFailure;
+        return null;
+    }
+
+    fn oauth(raw: *anyopaque, a: std.mem.Allocator, operation: foo.io.Context, provider: []const u8, notices: tui.LoginNotices) foo.io.Error!?[]const u8 {
+        if (std.mem.eql(u8, provider, "denied")) {
+            try notices.show(operation, "Open https://fixture.invalid/device and enter code ABCD-1234");
+            return try std.fmt.allocPrint(a, "login for {s} was not completed", .{provider});
+        }
+        const self: *LoginFixture = @ptrCast(@alignCast(raw));
+        try notices.show(operation, "Open this URL to log in:\n  https://fixture.invalid/authorize?state=1");
+        const path = self.release orelse {
+            try sleep(operation, 300);
+            return null;
+        };
+        while (true) {
+            try sleep(operation, 20);
+            if (std.Io.Dir.cwd().access(operation.io, path, .{})) |_| return null else |_| {}
+        }
+    }
+};
+
+/// A scripted `tui.Thinking`: sets the level on the UI's current model, as the host does.
+const Thinking = struct {
+    models: *Models,
+    fail: bool = false,
+
+    fn interface(self: *Thinking) tui.Thinking {
+        return .{ .context = self, .set_fn = set };
+    }
+
+    fn set(raw: *anyopaque, operation: foo.io.Context, level: foo.config.Reasoning) foo.io.Error!tui.Thought {
+        const self: *Thinking = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.fail) return .{ .failed = "the journal rejected the reasoning record" };
+        self.models.current.reasoning = level;
+        return .{ .model = self.models.current };
+    }
+};
+
+/// A scripted `tui.Mcp`: two servers that connect on reconnect, except `broken`, which fails.
+const Servers = struct {
+    none: bool = false,
+    rows: [3]tui.McpServer = .{
+        .{ .id = "pipe", .transport = .stdio, .state = .not_connected },
+        .{ .id = "web", .transport = .http, .state = .not_connected },
+        .{ .id = "broken", .transport = .stdio, .state = .not_connected },
+    },
+
+    fn interface(self: *Servers) tui.Mcp {
+        return .{ .context = self, .list_fn = list, .control_fn = control };
+    }
+
+    fn list(raw: *anyopaque, operation: foo.io.Context) foo.io.Error![]const tui.McpServer {
+        const self: *Servers = @ptrCast(@alignCast(raw));
+        try operation.check();
+        return if (self.none) &.{} else &self.rows;
+    }
+
+    fn control(raw: *anyopaque, operation: foo.io.Context, id: []const u8, action: tui.McpAction) foo.io.Error!?tui.McpState {
+        const self: *Servers = @ptrCast(@alignCast(raw));
+        try operation.check();
+        const row = for (&self.rows) |*row| {
+            if (std.mem.eql(u8, row.id, id)) break row;
+        } else return null;
+        row.state = switch (action) {
+            .disable => .disabled,
+            .enable => if (row.state == .disabled) .not_connected else row.state,
+            .reconnect => if (row.state == .disabled) .disabled else if (std.mem.eql(u8, id, "broken")) .failed else .connected,
+        };
+        return row.state;
+    }
+};
+
+/// A scripted `tui.Reload`: the files now say assistant yellow, status cyan, quit Ctrl+Q, and another
+/// endpoint.
+const Reloads = struct {
+    fails: bool = false,
+
+    fn interface(self: *Reloads) tui.Reload {
+        return .{ .context = self, .reload_fn = reload };
+    }
+
+    fn reload(raw: *anyopaque, operation: foo.io.Context) foo.io.Error!tui.Reloaded {
+        const self: *Reloads = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.fails) return .{ .failed = "config invalid_json from file at /fixture/.foo/config.json" };
+        return .{ .settings = .{
+            .runtime = .{
+                .model = .{ .family = .openai_responses, .endpoint = "https://reloaded.invalid", .id = "fixture" },
+                .cwd = ".",
+            },
+            .tui = .{ .keys = .{ .quit = .@"ctrl+q" }, .colors = .{ .assistant = .yellow, .status = .cyan } },
+            .provider = "fixture",
+            .id = "fixture",
+        } };
+    }
+};

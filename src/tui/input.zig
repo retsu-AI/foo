@@ -8,6 +8,8 @@ pub const Action = union(enum) {
     edit: Edit,
     /// Ctrl+F: toggle the favorite of the highlighted picker row.
     favorite,
+    /// Tab outside a paste: accept the highlighted command completion, else a space.
+    complete,
 };
 pub const Edit = enum { left, right, up, down, home, end, backspace, delete, page_up, page_down };
 
@@ -85,7 +87,7 @@ pub const Parser = struct {
                 },
                 '\t' => {
                     try self.finishUtf(receiver);
-                    try receiver.input(.{ .literal = " " });
+                    try receiver.input(.complete);
                 },
                 else => try self.literal(byte, receiver),
             },
@@ -244,4 +246,15 @@ test "Ctrl+F is the favorite action as a control byte and as CSI-u" {
     try std.testing.expect(recorder.actions.items[1] == .literal);
     try std.testing.expectEqualStrings("a", recorder.literals.items);
     try std.testing.expectEqual(Action.favorite, recorder.actions.items[2]);
+}
+
+test "Tab is the complete action when typed and a space inside a paste" {
+    var recorder: Recorder = .{};
+    defer recorder.actions.deinit(std.testing.allocator);
+    defer recorder.literals.deinit(std.testing.allocator);
+    var parser: Parser = .{};
+    for ("\t\x1b[200~a\tb\x1b[201~") |byte| try parser.feed(byte, 0, &recorder);
+    try std.testing.expectEqual(@as(usize, 4), recorder.actions.items.len);
+    try std.testing.expectEqual(Action.complete, recorder.actions.items[0]);
+    try std.testing.expectEqualStrings("a b", recorder.literals.items);
 }

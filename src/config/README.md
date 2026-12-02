@@ -17,7 +17,7 @@ pub fn resolve(
 pub fn effectiveJson(allocator: std.mem.Allocator, settings: Effective) Error![]const u8;
 ```
 
-`Input.cwd` is an absolute invocation directory. `Input.preset` is `none` by default or explicitly `coding`. `Input.layers` contains `Layer` records with a `foo.config.Source`, optional `location`, and data supplied as `.json`, `.file`, or `.optional_file`. `Input.readiness` is an optional callback that says whether a credential is available; the resolver calls it only when nothing selects a model. `Input.model_optional` lets `foo models` and a `--resume` launch resolve the providers when no model can be selected: the listing needs none, and a resume takes its selection from the journal's model record.
+`Input.cwd` is an absolute invocation directory. `Input.preset` is `none` by default or explicitly `coding`. `Input.layers` contains `Layer` records with a `foo.config.Source`, optional `location`, and data supplied as `.json`, `.file`, or `.optional_file`. `Input.readiness` is an optional callback that says whether a credential is available; the resolver calls it only when nothing selects a model. `Input.model_optional` lets `foo models` and a `--resume` launch resolve the providers when no model can be selected: the listing needs none, and a resume takes its selection from the journal's model record. `Input.defer_reasoning_check` lets such a resume, without `--model` or `--provider`, accept a reasoning level the configured model's family does not take; the CLI checks the level against the model the journal restores.
 
 Only `file`, `environment`, and `command_line` are accepted layer sources. The `.file` and `.optional_file` data variants require the `file` source. An `.optional_file` layer is skipped when the file is missing. An environment layer is a JSON patch supplied by the caller after its own declared environment handling. Only caller-supplied environment patches take part in precedence.
 
@@ -39,7 +39,7 @@ The executable applies file layers in this order. Each layer takes precedence ov
 2. Approved project `.foo/config.json`.
 3. `--config` files in command order.
 
-`FOO_CONFIG_JSON` and CLI overrides apply after the files. `--model PROVIDER/ID` selects the model and accepts an unlisted model ID under an existing provider (`ModelPatch.ad_hoc`; the TUI `/model` switch clears it, so a user provider's model must be listed there). `--model ID` without a provider keeps the selected provider: the one from `--provider`, else the configured `model`, else the zero-config pick. `--provider ID` selects a built-in's `default_model`, or the configured `model` when it names that provider, or a user provider's first model in declaration order. `--provider` and a qualified `--model` must name the same provider. `--family FAMILY` and `--credential-env NAME` override the selected provider. `--endpoint URL` overrides the selected model's complete POST URL.
+`FOO_CONFIG_JSON` and CLI overrides apply after the files. `--model PROVIDER/ID` selects the model and accepts an unlisted model ID under an existing provider (`ModelPatch.ad_hoc`; the TUI `/model` switch clears it, so a user provider's model must be listed there). `--model ID` without a provider keeps the selected provider: the one from `--provider`, else the configured `model`, else the zero-config pick. `--provider ID` selects a built-in's `default_model`, or the configured `model` when it names that provider, or a user provider's first model in declaration order. `--provider` and a qualified `--model` must name the same provider. `--family FAMILY` and `--credential-env NAME` override the selected provider. `--endpoint URL` overrides the selected model's complete POST URL. `--thinking LEVEL` overrides the configured `thinking`.
 
 With nothing selected, the resolver asks `Input.readiness` about each built-in in registry order and selects the first one that has a credential, using its `default_model`. When none has one, resolution fails at `model` with `no model selected and no provider has a credential. Run foo auth login PROVIDER or set "model" in config`.
 
@@ -74,6 +74,7 @@ For editor completion and validation, set `"$schema": "../src/config/schema.json
 | `version` | Integer `1` | Omitted means version 1 |
 | `providers` | Object keyed by provider ID | Each provider defines its protocol, base URL, and models |
 | `model` | String `provider/id` | Selects a configured model |
+| `thinking` | `none`, `minimal`, `low`, `medium`, `high`, `max`, or `xhigh` | Null; the request carries only `options` |
 | `cwd` | Nonempty path string | Invocation directory |
 | `system_prompt` | Atomic object with `text` and `append_files` | Empty text and list |
 | `enabled_tools` | Unique nonempty string array | `[]`; names remain data for tool owners |
@@ -109,8 +110,9 @@ Each value under `providers.<id>.models` accepts these fields.
 | `endpoint` | Complete HTTP or HTTPS POST URL | Use the provider route |
 | `options` | JSON object of model overrides | `{}` |
 | `max_output_tokens` | Positive unsigned 32-bit integer | `4096` |
+| `thinking` | A reasoning level, as the root key | The root `thinking` |
 
-The resolver appends `/responses`, `/chat/completions`, or `/messages` to the base URL path for the matching family. When a model supplies an endpoint, the resolver uses that URL as written. URLs reject missing hosts, user information, fragments, whitespace, control bytes, backslashes, and port zero. The resolver lowercases the URL scheme. A model's option keys override the provider's keys in `runtime.model.options_json`. The provider adapter validates the combined options. [Provider routes](../providers/routes.md)
+The resolver appends `/responses`, `/chat/completions`, or `/messages` to the base URL path for the matching family. When a model supplies an endpoint, the resolver uses that URL as written. URLs reject missing hosts, user information, fragments, whitespace, control bytes, backslashes, and port zero. The resolver lowercases the URL scheme. A model's option keys override the provider's keys in `runtime.model.options_json`. The provider adapter validates the combined options. `thinking` sets `runtime.model.reasoning`, with provenance `model.reasoning`. The request encoder writes it in the family's own field and it replaces the same field in `options`: `reasoning.effort` for `openai_responses`, `reasoning_effort` for `openai_chat`, and for `anthropic_messages` `thinking: {"type":"disabled"}` at `none`, otherwise `thinking: {"type":"adaptive"}` with `output_config.effort`. Anthropic has no `minimal` or `xhigh` level, so resolution fails with a sentence naming the levels it takes. [Provider routes](../providers/routes.md)
 
 Environment credentials resolve when the provider needs to authenticate. A literal credential supplies a fixed key. An `auth` credential looks up that provider ID in the private user credential store. [Credential commands](../auth/README.md)
 

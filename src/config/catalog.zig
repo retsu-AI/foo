@@ -10,6 +10,8 @@ const Catalog = @This();
 
 providers: std.StringArrayHashMapUnmanaged(Provider) = .empty,
 selection: ?Field(Selection) = null,
+/// The top-level `thinking`. A model entry's own `thinking` overrides it.
+thinking: ?Field(cfg.Reasoning) = null,
 
 const Selection = struct { provider: []const u8, model: []const u8 };
 
@@ -88,7 +90,7 @@ const Provider = struct {
         const models = try state.a.alloc(cfg.ModelEntry, self.models.count());
         for (self.models.keys(), self.models.values(), models) |id, entry, *model| {
             try state.operation.check();
-            inline for (.{ "name", "endpoint", "options", "max_output_tokens" }) |key| {
+            inline for (.{ "name", "endpoint", "options", "max_output_tokens", "thinking" }) |key| {
                 if (@field(entry, key)) |setting| try state.provenance.append(state.a, setting.origin);
             }
             const listed = builtins.model(self.catalog, id);
@@ -98,6 +100,7 @@ const Provider = struct {
                 .endpoint = if (entry.endpoint) |v| v.value else null,
                 .options_json = if (entry.options) |v| try optionsJson(state.a, v.value) else "{}",
                 .max_output_tokens = if (entry.max_output_tokens) |v| v.value else if (listed) |v| builtins.outputTokens(v.*) else cfg.default_max_output_tokens,
+                .reasoning = if (entry.thinking) |v| v.value else null,
             };
         }
         return .{
@@ -118,6 +121,7 @@ const ModelEntry = struct {
     endpoint: ?Field(?[]const u8) = null,
     options: ?Field(Options) = null,
     max_output_tokens: ?Field(u32) = null,
+    thinking: ?Field(cfg.Reasoning) = null,
 };
 
 const IdKind = cfg.IdKind;
@@ -228,7 +232,7 @@ fn applyProvider(state: *Parse, provider: *Provider, path: []const u8, value: Va
 }
 
 fn applyModel(state: *Parse, entry: *ModelEntry, path: []const u8, value: Value) Error!void {
-    const obj = try state.object(value, path, &.{ "name", "endpoint", "options", "max_output_tokens" });
+    const obj = try state.object(value, path, &.{ "name", "endpoint", "options", "max_output_tokens", "thinking" });
     if (obj.get("name")) |v| {
         const p = try state.join(path, "name");
         const name: ?[]const u8 = if (v == .null) null else try state.string(v, p, false);
@@ -248,6 +252,15 @@ fn applyModel(state: *Parse, entry: *ModelEntry, path: []const u8, value: Value)
         const p = try state.join(path, "max_output_tokens");
         entry.max_output_tokens = field(state, p, try state.integer(u32, v, p, false));
     }
+    if (obj.get("thinking")) |v| {
+        const p = try state.join(path, "thinking");
+        entry.thinking = field(state, p, try state.enumeration(cfg.Reasoning, v, p));
+    }
+}
+
+pub fn setThinking(self: *Catalog, state: *Parse, value: Value) Error!void {
+    self.thinking = field(state, "thinking", try state.enumeration(cfg.Reasoning, value, "thinking"));
+    try state.mark("thinking");
 }
 
 fn choose(self: *const Catalog, state: *Parse, input: root.Input) Error!Field(Selection) {
@@ -396,6 +409,19 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
         .options_json = options_json,
         .max_output_tokens = model.max_output_tokens,
     };
+    const reasoning: ?Field(cfg.Reasoning) = if (patch.thinking) |picked|
+        .{ .value = picked.level, .origin = .{ .key = "thinking", .source = .command_line, .location = picked.location } }
+    else
+        selected.value_ptr.thinking orelse self.thinking;
+    if (reasoning) |level| {
+        if (!input.defer_reasoning_check and !level.value.supports(family)) {
+            state.useOrigin(level.origin);
+            state.report(level.origin.key, .invalid_value);
+            state.diagnostic.*.?.message = level.value.refusal(try state.a.alloc(u8, 128), family);
+            return error.InvalidConfiguration;
+        }
+        state.settings.runtime.model.reasoning = level.value;
+    }
 
     try state.provenance.append(state.a, chosen.origin);
     try derived(state, "model.id", chosen.origin);
@@ -408,6 +434,7 @@ pub fn finish(self: *Catalog, state: *Parse, input: root.Input) Error!void {
     else
         originOf(provider.options) orelse originOf(selected.value_ptr.options));
     try derived(state, "model.max_output_tokens", originOf(selected.value_ptr.max_output_tokens));
+    try derived(state, "model.reasoning", originOf(reasoning));
 }
 
 fn completeAll(self: *Catalog, state: *Parse, selected_provider: ?[]const u8) Error!root.ProviderMap {

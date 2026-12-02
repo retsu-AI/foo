@@ -163,7 +163,8 @@ pub const Session = struct {
     authentication: auth.Resolver,
     provider: providers.Adapter,
     local: ?Local = null,
-    peers: ?[]Peer = null,
+    /// One per `settings.runtime.mcp_servers` entry, in order.
+    slots: []Slot,
     operation_ids: std.atomic.Value(u64) = .init(1),
 
     pub fn open(app: *App, operation: io.Context, effective: configuration.Effective, id: foo.events.SessionId, host: foo.host.Host, mode: OpenMode) (io.Error || error{SessionUnavailable})!*Session {
@@ -172,6 +173,9 @@ pub const Session = struct {
         cwd.close(operation.io);
         const self = try app.allocator.create(Session);
         errdefer app.allocator.destroy(self);
+        const slots = try app.allocator.alloc(Slot, effective.runtime.mcp_servers.len);
+        errdefer app.allocator.free(slots);
+        for (slots, effective.runtime.mcp_servers) |*slot, server| slot.* = .{ .server = server };
         self.* = .{
             .app = app,
             .id = id,
@@ -182,6 +186,7 @@ pub const Session = struct {
             .transport = try app.httpClient(operation),
             .authentication = app.authentication,
             .provider = undefined,
+            .slots = slots,
         };
         errdefer self.transport.deinit();
         self.authentication.http = self.transport.interface();
@@ -254,14 +259,20 @@ pub const Session = struct {
             local.store.deinit();
             local.dir.close(operation.io);
         }
-        if (self.peers) |peers| {
-            defer self.app.allocator.free(peers);
-            var failure: ?io.Error = null;
-            for (peers) |*peer| peer.deinit(operation) catch |err| {
-                failure = err;
-            };
-            if (failure) |err| return err;
-        }
+        defer self.app.allocator.free(self.slots);
+        var failure: ?io.Error = null;
+        for (self.slots) |*slot| slot.close(self.app.allocator, operation) catch |err| {
+            failure = err;
+        };
+        if (failure) |err| return err;
+    }
+
+    /// Closes every peer under the cleanup deadline. A host that frees reloaded settings, which
+    /// open peers borrow, calls this first.
+    pub fn closePeersAfter(self: *Session, operation: io.Context) void {
+        self.closePeers(operation) catch {
+            std.Io.File.stderr().writeStreamingAll(operation.io, "foo: MCP cleanup could not be confirmed\n") catch {};
+        };
     }
 
     pub fn closeAfter(self: *Session, operation: io.Context) void {
@@ -290,9 +301,48 @@ pub const Session = struct {
     /// Takes the model of a switch or a restored selection. Everything else stays the launch
     /// configuration: cached MCP peers borrow `mcp_servers` and `launch` from it for the life of
     /// the session, and a switch resolves the same layers with another model anyway.
+    /// The provenance comes along because `switched` resolved the new model's entries, such as
+    /// `model.reasoning`, and the old list may live in an arena the caller is about to free.
     pub fn switchModel(self: *Session, switched: configuration.Effective) void {
         self.settings.runtime.model = switched.runtime.model;
+        self.settings.runtime.provenance = switched.runtime.provenance;
         self.settings.selected = switched.selected;
+    }
+
+    /// Rebinds the session to a reloaded configuration, or returns the sentence that says why it
+    /// needs a restart. Open peers close because they borrow the old servers; the next run or
+    /// `/mcp reconnect` opens them again. A disabled server id stays disabled.
+    pub fn rebind(self: *Session, operation: io.Context, next: configuration.Effective) io.Error!?[]const u8 {
+        // The journal's identity is the working directory, and its store stays open.
+        if (!std.mem.eql(u8, next.runtime.cwd, self.settings.runtime.cwd))
+            return "the working directory changed. Restart foo to use it";
+        const before = self.settings.launch.session.directory;
+        const after = next.launch.session.directory;
+        if ((before == null) != (after == null) or (before != null and !std.mem.eql(u8, before.?, after.?)))
+            return "the session directory changed. Restart foo to use it";
+        // The open store enforces the limits it was built with. Without one nothing reads them.
+        if (self.local != null and !std.meta.eql(next.launch.session.limits, self.settings.launch.session.limits))
+            return "the session limits changed. Restart foo to use them";
+        const slots = try self.app.allocator.alloc(Slot, next.runtime.mcp_servers.len);
+        for (slots, next.runtime.mcp_servers) |*slot, server| slot.* = .{
+            .server = server,
+            .link = if (self.isDisabled(server.id)) .disabled else .closed,
+        };
+        // A peer that does not confirm its shutdown is still gone from this session.
+        self.closePeers(operation) catch {};
+        self.app.allocator.free(self.slots);
+        self.slots = slots;
+        self.settings = next;
+        self.launch_cwd = next.runtime.cwd;
+        self.provider.retry_attempts = next.runtime.retry_attempts;
+        return null;
+    }
+
+    fn isDisabled(self: *const Session, id: []const u8) bool {
+        for (self.slots) |slot| {
+            if (std.mem.eql(u8, slot.server.id, id)) return slot.link == .disabled;
+        }
+        return false;
     }
 
     fn noTool(_: *anyopaque, _: alloc, _: io.Context, _: foo.tool.Invocation) io.Error!foo.tool.Result {
@@ -342,7 +392,7 @@ pub const Session = struct {
                     .timeout_ms = custom.timeout_ms,
                 });
                 break;
-            } else try remote_aliases.append(scratch, name);
+            } else if (!self.onlyDisabled(name)) try remote_aliases.append(scratch, name);
         }
         var local: ?tools.Registry = null;
         defer if (local) |*registry| registry.deinit();
@@ -373,11 +423,11 @@ pub const Session = struct {
             });
             try registries.append(scratch, local.?.interface());
         }
-        const peers: []Peer = if (remote_aliases.items.len == 0) &.{} else try self.openPeers(operation, remote_aliases.items);
+        const peers: []const *Peer = if (remote_aliases.items.len == 0) &.{} else try self.openPeers(scratch, operation, remote_aliases.items);
         const remote = try scratch.alloc(mcp.Registry, peers.len);
         var opened: usize = 0;
         defer for (remote[0..opened]) |*registry| registry.deinit();
-        for (peers, remote) |*peer, *registry| {
+        for (peers, remote) |peer, *registry| {
             registry.* = mcp.Registry.init(a, operation, &peer.client, .{
                 .enabled_aliases = selected,
                 .reserved_aliases = reserved.items,
@@ -394,39 +444,150 @@ pub const Session = struct {
         }
         var set = mcp.RegistrySet.init(a, registries.items, settings.limits.catalog_bytes) catch |err| return mcpError(err);
         defer set.deinit();
-        if (set.declarations.len < locals.items.len + remote_aliases.items.len) return error.Unavailable;
+        if (set.declarations.len < locals.items.len + remote_aliases.items.len - self.excused(set.declarations, remote_aliases.items))
+            return error.Unavailable;
         turn.tools = set.interface();
         return (try self.app.engine.run(a, operation, turn, sink)).outcome;
     }
 
-    fn openPeers(self: *Session, operation: io.Context, aliases: []const []const u8) io.Error![]Peer {
-        if (self.peers) |peers| return peers;
-        const servers = self.settings.runtime.mcp_servers;
-        const a = self.app.allocator;
-        var selected: usize = 0;
-        for (servers) |server| {
-            if (suppliesTool(server, aliases)) selected += 1;
+    /// The open peer of every server that may supply one of `aliases`, opening those not open yet.
+    fn openPeers(self: *Session, scratch: alloc, operation: io.Context, aliases: []const []const u8) io.Error![]const *Peer {
+        var peers: std.ArrayList(*Peer) = .empty;
+        for (self.slots) |*slot| {
+            if (slot.link == .disabled or !suppliesTool(slot.server, aliases)) continue;
+            try peers.append(scratch, try self.connect(operation, slot));
         }
-        if (selected == 0) return error.InvalidInput;
-        const peers = try a.alloc(Peer, selected);
-        errdefer a.free(peers);
+        if (peers.items.len == 0) return error.InvalidInput;
+        return peers.items;
+    }
+
+    /// Whether every server that may supply `alias` is disabled, so the run goes without it.
+    fn onlyDisabled(self: *const Session, alias: []const u8) bool {
+        var disabled = false;
+        for (self.slots) |slot| {
+            if (!mcp.catalog.maySupplyAlias(slot.server.id, alias)) continue;
+            if (slot.link != .disabled) return false;
+            disabled = true;
+        }
+        return disabled;
+    }
+
+    /// How many of `aliases` the open peers did not declare but a disabled server may supply.
+    /// Prefixes overlap: with `work` enabled, `onlyDisabled` keeps `mcp_work_docs_lookup` even
+    /// though only the disabled `work_docs` declares it.
+    fn excused(self: *const Session, declarations: []const foo.tool.Declaration, aliases: []const []const u8) usize {
         var count: usize = 0;
-        errdefer {
-            const shield = operation.io.swapCancelProtection(.blocked);
-            defer _ = operation.io.swapCancelProtection(shield);
-            const token: io.Cancellation = .{};
-            const cleanup = cleanupContext(operation, &token, self.settings.launch.process.cleanup_ms);
-            for (peers[0..count]) |*peer| peer.deinit(cleanup) catch {};
+        for (aliases) |alias| {
+            for (declarations) |declaration| {
+                if (std.mem.eql(u8, declaration.spec.name, alias)) break;
+            } else for (self.slots) |slot| {
+                if (slot.link == .disabled and mcp.catalog.maySupplyAlias(slot.server.id, alias)) {
+                    count += 1;
+                    break;
+                }
+            }
         }
-        for (servers) |server| {
-            if (!suppliesTool(server, aliases)) continue;
-            const peer = &peers[count];
-            const profile = try peer.open(self.app, operation, server, self.settings, self.launch_cwd);
-            count += 1;
-            if (profile.capabilities.tools_changed) try peer.watchTools(operation);
+        return count;
+    }
+
+    /// Applies `action` to the server `id` and returns its new state, or null for an unknown id.
+    /// `reconnect` closes the peer and opens it now; a disabled server stays disabled. `disable`
+    /// closes the peer and keeps its tools out of later runs; `enable` lets the next run open it.
+    /// A peer whose shutdown fails is gone all the same, so the action still completes.
+    pub fn controlPeer(self: *Session, operation: io.Context, id: []const u8, action: PeerAction) io.Error!?PeerState {
+        const slot = for (self.slots) |*slot| {
+            if (std.mem.eql(u8, slot.server.id, id)) break slot;
+        } else return null;
+        switch (action) {
+            .enable => if (slot.link == .disabled) {
+                slot.link = .closed;
+            },
+            .disable => {
+                try self.closeQuietly(operation, slot);
+                slot.link = .disabled;
+            },
+            .reconnect => if (slot.link != .disabled) {
+                try self.closeQuietly(operation, slot);
+                _ = self.connect(operation, slot) catch |err| switch (err) {
+                    error.Cancelled, error.OutOfMemory => |e| return e,
+                    else => {},
+                };
+            },
         }
-        self.peers = peers;
-        return peers;
+        return slot.state();
+    }
+
+    /// Closes every open peer, so the next run or reconnect opens it again. Disabled stays.
+    pub fn closePeers(self: *Session, operation: io.Context) io.Error!void {
+        var failure: ?io.Error = null;
+        for (self.slots) |*slot| self.closeSlot(operation, slot) catch |err| {
+            failure = err;
+        };
+        if (failure) |err| return err;
+    }
+
+    fn closeQuietly(self: *Session, operation: io.Context, slot: *Slot) error{ Cancelled, OutOfMemory }!void {
+        self.closeSlot(operation, slot) catch |err| switch (err) {
+            error.Cancelled, error.OutOfMemory => |e| return e,
+            else => {},
+        };
+    }
+
+    fn closeSlot(self: *Session, operation: io.Context, slot: *Slot) io.Error!void {
+        if (slot.link == .failed) slot.link = .closed;
+        const shield = operation.io.swapCancelProtection(.blocked);
+        defer _ = operation.io.swapCancelProtection(shield);
+        const token: io.Cancellation = .{};
+        try slot.close(self.app.allocator, cleanupContext(operation, &token, self.settings.launch.process.cleanup_ms));
+    }
+
+    fn connect(self: *Session, operation: io.Context, slot: *Slot) io.Error!*Peer {
+        if (slot.link == .open) return slot.link.open;
+        const a = self.app.allocator;
+        const peer = try a.create(Peer);
+        errdefer a.destroy(peer);
+        self.start(operation, slot.server, peer) catch |err| {
+            slot.link = if (err == error.Cancelled) .closed else .failed;
+            return err;
+        };
+        slot.link = .{ .open = peer };
+        return peer;
+    }
+
+    fn start(self: *Session, operation: io.Context, server: foo.config.McpServer, peer: *Peer) io.Error!void {
+        const profile = try peer.open(self.app, operation, server, self.settings, self.launch_cwd);
+        if (profile.capabilities.tools_changed) peer.watchTools(operation) catch |err| {
+            peer.closeAfter(operation, self.settings.launch.process.cleanup_ms) catch {};
+            return err;
+        };
+    }
+};
+
+pub const PeerState = enum { not_connected, connected, failed, disabled };
+pub const PeerAction = enum { reconnect, enable, disable };
+
+/// A configured MCP server and its peer. The server borrows from the session's settings.
+pub const Slot = struct {
+    server: foo.config.McpServer,
+    link: union(enum) { closed, open: *Peer, failed, disabled } = .closed,
+
+    pub fn state(self: Slot) PeerState {
+        return switch (self.link) {
+            .closed => .not_connected,
+            .failed => .failed,
+            .disabled => .disabled,
+            .open => |peer| if (peer.client.profile != null and !peer.client.expired.load(.acquire)) .connected else .failed,
+        };
+    }
+
+    fn close(self: *Slot, a: alloc, operation: io.Context) io.Error!void {
+        const peer = switch (self.link) {
+            .open => |peer| peer,
+            else => return,
+        };
+        self.link = .closed;
+        defer a.destroy(peer);
+        try peer.deinit(operation);
     }
 };
 
@@ -632,15 +793,22 @@ pub const ModelSwitcher = struct {
     provider: []const u8,
     /// Lives until `deinit`; the TUI borrows the resolved model from it after a switch.
     retained: std.heap.ArenaAllocator,
+    /// The rule behind the current model, so `/reload` resolves the same one.
+    rule: cli.models.Rule = .restored,
 
-    pub fn init(app: *App, session: *Session, launch: configuration.Input, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
+    /// `thinking` is the level the user chose, which every switch carries.
+    pub fn init(app: *App, session: *Session, launch: configuration.Input, thinking: ?configuration.Thinking, config_directory: ?[]const u8, std_io: std.Io) io.Error!ModelSwitcher {
         // A bad favorites file never blocks the picker: it loads empty with a fault Ctrl+F reports.
         var favorites = try cli.favorites.load(app.allocator, std_io, config_directory);
         errdefer favorites.deinit();
         return .{
             .app = app,
             .session = session,
-            .launch = launch,
+            .launch = with: {
+                var carried = launch;
+                carried.model_patch.thinking = thinking;
+                break :with carried;
+            },
             .config_directory = config_directory,
             .arena = .init(app.allocator),
             .retained = .init(app.allocator),
@@ -658,6 +826,30 @@ pub const ModelSwitcher = struct {
 
     pub fn interface(self: *ModelSwitcher) tui.Models {
         return .{ .context = self, .list_fn = list, .select_fn = select, .favorite_fn = favorite };
+    }
+
+    /// The host side of `/thinking`. It lives here because every later switch carries the level.
+    pub fn thinkingInterface(self: *ModelSwitcher) tui.Thinking {
+        return .{ .context = self, .set_fn = setThinking };
+    }
+
+    fn setThinking(raw: *anyopaque, operation: io.Context, level: foo.config.Reasoning) io.Error!tui.Thought {
+        const self: *ModelSwitcher = @ptrCast(@alignCast(raw));
+        try operation.check();
+        if (self.session.local) |*local| {
+            cli.models.recordReasoning(local.store.interface(), operation, level) catch |err| return switch (err) {
+                error.OutOfMemory, error.Cancelled, error.DeadlineExceeded => |shared| shared,
+                else => .{ .failed = "the journal rejected the reasoning record" },
+            };
+        }
+        self.launch.model_patch.thinking = .{ .level = level, .location = "/thinking" };
+        self.session.settings.runtime.model.reasoning = level;
+        const provenance = try self.retained.allocator().dupe(foo.config.Provenance, self.session.settings.runtime.provenance);
+        for (provenance) |*entry| if (std.mem.eql(u8, entry.key, "model.reasoning")) {
+            entry.* = .{ .key = entry.key, .source = .command_line, .location = "/thinking", .input_key = "thinking" };
+        };
+        self.session.settings.runtime.provenance = provenance;
+        return .{ .model = self.session.settings.runtime.model };
     }
 
     fn list(raw: *anyopaque, operation: io.Context) io.Error![]const tui.Choice {
@@ -715,6 +907,7 @@ pub const ModelSwitcher = struct {
                 self.app.allocator.free(self.provider);
                 self.provider = provider;
                 self.session.switchModel(effective);
+                self.rule = .switched;
                 self.retained.deinit();
                 self.retained = scratch;
                 return .{ .model = .{ .model = effective.runtime.model, .provider = effective.selected.provider, .id = effective.selected.model } };
@@ -746,6 +939,53 @@ pub const ModelSwitcher = struct {
     }
 };
 
+/// The host side of `/reload`: the launch's configuration layers resolved again around the current
+/// model, then bound to the session.
+pub const Reloader = struct {
+    switcher: *ModelSwitcher,
+    /// Holds the session's settings after a reload until the next one replaces them.
+    retained: std.heap.ArenaAllocator,
+    /// The last failure sentence.
+    message: std.heap.ArenaAllocator,
+
+    pub fn init(switcher: *ModelSwitcher) Reloader {
+        const a = switcher.app.allocator;
+        return .{ .switcher = switcher, .retained = .init(a), .message = .init(a) };
+    }
+
+    pub fn deinit(self: *Reloader) void {
+        self.retained.deinit();
+        self.message.deinit();
+    }
+
+    pub fn interface(self: *Reloader) tui.Reload {
+        return .{ .context = self, .reload_fn = reload };
+    }
+
+    fn reload(raw: *anyopaque, operation: io.Context) io.Error!tui.Reloaded {
+        const self: *Reloader = @ptrCast(@alignCast(raw));
+        const switcher = self.switcher;
+        const session = switcher.session;
+        var scratch = std.heap.ArenaAllocator.init(switcher.app.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const current = session.settings;
+        const text = try std.mem.concat(a, u8, &.{ current.selected.provider, "/", current.selected.model });
+        const next = switch (try cli.models.select(a, operation, switcher.launch, &switcher.app.authentication, text, current.selected.provider, switcher.rule)) {
+            .failed => |failure| return self.fail(failure.message),
+            .model => |resolved| resolved,
+        };
+        if (try session.rebind(operation, next)) |refusal| return self.fail(refusal);
+        std.mem.swap(std.heap.ArenaAllocator, &self.retained, &scratch);
+        return .{ .settings = .{ .runtime = next.runtime, .tui = next.launch.tui, .provider = next.selected.provider, .id = next.selected.model } };
+    }
+
+    fn fail(self: *Reloader, sentence: []const u8) io.Error!tui.Reloaded {
+        _ = self.message.reset(.retain_capacity);
+        return .{ .failed = try self.message.allocator().dupe(u8, sentence) };
+    }
+};
+
 /// The host side of `/config`: the session's effective configuration, redacted.
 pub const ConfigView = struct {
     session: *Session,
@@ -773,6 +1013,47 @@ pub const ConfigView = struct {
         };
     }
 };
+
+/// The host side of `/mcp`: the session's configured servers and their peers.
+pub const McpView = struct {
+    session: *Session,
+    rows: std.ArrayList(tui.McpServer) = .empty,
+
+    pub fn deinit(self: *McpView) void {
+        self.rows.deinit(self.session.app.allocator);
+    }
+
+    pub fn interface(self: *McpView) tui.Mcp {
+        return .{ .context = self, .list_fn = list, .control_fn = control };
+    }
+
+    fn list(raw: *anyopaque, operation: io.Context) io.Error![]const tui.McpServer {
+        const self: *McpView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        self.rows.clearRetainingCapacity();
+        for (self.session.slots) |slot| try self.rows.append(self.session.app.allocator, .{
+            .id = slot.server.id,
+            .transport = switch (slot.server.transport) {
+                .stdio => .stdio,
+                .http => .http,
+            },
+            .state = sameTag(tui.McpState, slot.state()),
+        });
+        return self.rows.items;
+    }
+
+    fn control(raw: *anyopaque, operation: io.Context, id: []const u8, action: tui.McpAction) io.Error!?tui.McpState {
+        const self: *McpView = @ptrCast(@alignCast(raw));
+        const state = try self.session.controlPeer(operation, id, sameTag(PeerAction, action)) orelse return null;
+        return sameTag(tui.McpState, state);
+    }
+};
+
+fn sameTag(comptime T: type, value: anytype) T {
+    return switch (value) {
+        inline else => |tag| @field(T, @tagName(tag)),
+    };
+}
 
 /// The host side of `/logout`: the stored logins of the user configuration directory.
 pub const AuthView = struct {
@@ -828,3 +1109,155 @@ pub const AuthView = struct {
         return failed.message;
     }
 };
+
+/// The host side of `/login`: the `foo auth login` provider table and plan, and the store.
+pub const LoginView = struct {
+    app: *App,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(app: *App) LoginView {
+        return .{ .app = app, .arena = .init(app.allocator) };
+    }
+
+    pub fn deinit(self: *LoginView) void {
+        self.arena.deinit();
+    }
+
+    pub fn interface(self: *LoginView) tui.LoginHost {
+        return .{ .context = self, .providers_fn = providerList, .plan_fn = plan, .put_key_fn = putKey, .oauth_fn = runOAuth };
+    }
+
+    fn providerList(raw: *anyopaque, operation: io.Context) io.Error![]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        _ = self.arena.reset(.retain_capacity);
+        const table = try cli.providerTable(self.arena.allocator(), self.app.authentication.registry);
+        return std.mem.trimEnd(u8, table, "\n");
+    }
+
+    fn plan(raw: *anyopaque, operation: io.Context, provider: []const u8) io.Error!tui.LoginPlan {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        try operation.check();
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        if (self.app.authentication.store == null) return .{ .failed = AuthView.no_store };
+        if (!cli.login.isBuiltin(provider)) return .{ .failed = try cli.login.unknownProvider(a, provider, "Run /login to list providers") };
+        return switch (try cli.login.plan(a, provider, .auto, auth.findFlow(self.app.authentication.registry, provider), true)) {
+            .api_key => .api_key,
+            .oauth => .oauth,
+            .refuse => |message| .{ .failed = message },
+        };
+    }
+
+    fn putKey(raw: *anyopaque, operation: io.Context, provider: []const u8, key: []const u8) io.Error!?[]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const store = self.app.authentication.store orelse return AuthView.no_store;
+        store.put(a, operation, provider, .{ .api_key = key }) catch |err| return switch (err) {
+            error.InvalidInput => "the API key holds spaces or control characters",
+            else => (cli.authFailureMessage(a, store, err) catch |shared| return shared).message,
+        };
+        return null;
+    }
+
+    /// Runs on the TUI's login task, so it touches only `app.authentication`, which it reads,
+    /// and an HTTP client of its own.
+    fn runOAuth(raw: *anyopaque, a: alloc, operation: io.Context, provider: []const u8, notices: tui.LoginNotices) io.Error!?[]const u8 {
+        const self: *LoginView = @ptrCast(@alignCast(raw));
+        const resolver = &self.app.authentication;
+        const store = resolver.store orelse return AuthView.no_store;
+        const flow_login = switch (try cli.login.plan(a, provider, .auto, auth.findFlow(resolver.registry, provider), true)) {
+            .oauth => |f| f,
+            .api_key => return "this provider takes an API key",
+            .refuse => |message| return message,
+        };
+        var client = try self.app.httpClient(operation);
+        defer client.deinit();
+        var prompt: OAuthPrompt = .{ .notices = notices };
+        const token = flow_login(.{
+            .a = a,
+            .operation = operation,
+            .http = client.interface(),
+            .prompt = .{ .context = &prompt, .show_fn = OAuthPrompt.show },
+        }) catch |err| return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.Authentication => try std.fmt.allocPrint(a, "login for {s} was not completed", .{provider}),
+            error.DeadlineExceeded => try std.fmt.allocPrint(a, "login for {s} timed out", .{provider}),
+            else => |e| (try cli.authFailureMessage(a, store, e)).message,
+        };
+        store.put(a, operation, provider, .{ .oauth = token }) catch |err| return (try cli.authFailureMessage(a, store, err)).message;
+        return null;
+    }
+
+    const OAuthPrompt = struct {
+        notices: tui.LoginNotices,
+
+        fn show(raw: *anyopaque, operation: io.Context, notice: auth.Notice) auth.Error!void {
+            const self: *OAuthPrompt = @ptrCast(@alignCast(raw));
+            var buffer: [4096]u8 = undefined;
+            const bytes = switch (notice) {
+                .url => |url| std.fmt.bufPrint(&buffer, "Open this URL to log in:\n  {s}", .{url}),
+                .device_code => |device| std.fmt.bufPrint(&buffer, "Open {s} and enter code {s}", .{ device.uri, device.code }),
+            } catch return error.LimitExceeded;
+            try self.notices.show(operation, bytes);
+        }
+    };
+};
+
+test "a slot reports the state of its peer" {
+    const Wire = struct {
+        fn exchange(_: *anyopaque, _: alloc, _: io.Context, _: mcp.link.Request, _: ?mcp.link.Observer, _: *io.Delivery) mcp.link.Error!mcp.link.Reply {
+            return error.Unavailable;
+        }
+        fn shutdown(_: *anyopaque, _: io.Context) mcp.link.Error!void {}
+    };
+    var context: u8 = 0;
+    const server: foo.config.McpServer = .{ .id = "work", .transport = .{ .http = .{ .url = "https://work.invalid/mcp" } } };
+    var peer: Peer = .{
+        .app = undefined,
+        .client = try .init(.{ .context = &context, .exchange_fn = Wire.exchange, .shutdown_fn = Wire.shutdown }, .{ .server_id = server.id }),
+        .link = undefined,
+    };
+    try std.testing.expectEqual(PeerState.not_connected, (Slot{ .server = server }).state());
+    try std.testing.expectEqual(PeerState.failed, (Slot{ .server = server, .link = .failed }).state());
+    try std.testing.expectEqual(PeerState.disabled, (Slot{ .server = server, .link = .disabled }).state());
+    const open: Slot = .{ .server = server, .link = .{ .open = &peer } };
+    try std.testing.expectEqual(PeerState.failed, open.state());
+    peer.client.profile = .{ .revision = .@"2026-07-28", .capabilities = .{} };
+    try std.testing.expectEqual(PeerState.connected, open.state());
+    peer.client.expired.store(true, .release);
+    try std.testing.expectEqual(PeerState.failed, open.state());
+}
+
+test "control enables and disables a peer, and a disabled server's tools leave the run" {
+    const server: foo.config.McpServer = .{ .id = "work", .transport = .{ .http = .{ .url = "https://work.invalid/mcp" } } };
+    const other: foo.config.McpServer = .{ .id = "other", .transport = .{ .http = .{ .url = "https://other.invalid/mcp" } } };
+    var slots = [_]Slot{ .{ .server = server }, .{ .server = other } };
+    var app: App = .{ .allocator = std.testing.allocator, .environ = undefined, .authentication = undefined, .native = .{} };
+    var session: Session = undefined;
+    session.app = &app;
+    session.slots = &slots;
+    session.settings.launch = .{};
+    const cancellation: io.Cancellation = .{};
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    const operation: io.Context = .{ .io = std.testing.io, .cancellation = &cancellation, .clock = .{ .context = &app, .now_fn = Clock.now } };
+
+    try std.testing.expectEqual(null, try session.controlPeer(operation, "nope", .disable));
+    try std.testing.expect(!session.onlyDisabled("mcp_work_lookup"));
+    try std.testing.expectEqual(PeerState.disabled, (try session.controlPeer(operation, "work", .disable)).?);
+    try std.testing.expectEqual(PeerState.disabled, (try session.controlPeer(operation, "work", .reconnect)).?);
+    try std.testing.expect(session.onlyDisabled("mcp_work_lookup"));
+    try std.testing.expect(!session.onlyDisabled("mcp_other_lookup"));
+    try std.testing.expect(!session.onlyDisabled("mcp_nobody_lookup"));
+    try std.testing.expectEqual(PeerState.not_connected, (try session.controlPeer(operation, "work", .enable)).?);
+    try std.testing.expectEqual(PeerState.not_connected, (try session.controlPeer(operation, "work", .enable)).?);
+    try std.testing.expect(!session.onlyDisabled("mcp_work_lookup"));
+    slots[1].link = .failed;
+    try session.closePeers(operation);
+    try std.testing.expectEqual(PeerState.not_connected, slots[1].state());
+}

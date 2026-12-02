@@ -208,7 +208,7 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         report(operation.io, @errorName(err));
         return .host;
     };
-    var switcher = runtime.ModelSwitcher.init(app, session, launch, config_directory, operation.io) catch |err| {
+    var switcher = runtime.ModelSwitcher.init(app, session, launch, prepared.thinking, config_directory, operation.io) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);
     };
@@ -217,6 +217,14 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
     defer config_view.deinit();
     var auth_view = runtime.AuthView.init(app);
     defer auth_view.deinit();
+    var login_view = runtime.LoginView.init(app);
+    defer login_view.deinit();
+    var mcp_view: runtime.McpView = .{ .session = session };
+    defer mcp_view.deinit();
+    var reloader = runtime.Reloader.init(&switcher);
+    defer reloader.deinit();
+    // Open peers borrow the reloaded servers, so they close before `reloader` frees them.
+    defer session.closePeersAfter(operation);
     const selected = std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ settings.selected.provider, settings.selected.model }) catch {
         report(operation.io, "OutOfMemory");
         return .host;
@@ -237,6 +245,10 @@ fn runTui(app: *runtime.App, operation: foo.io.Context, launch: configuration.In
         .models = switcher.interface(),
         .config = config_view.interface(),
         .auth = auth_view.interface(),
+        .login = login_view.interface(),
+        .thinking = switcher.thinkingInterface(),
+        .mcp = mcp_view.interface(),
+        .reload = reloader.interface(),
     } }) catch |err| {
         report(operation.io, @errorName(err));
         return cli.Exit.fromError(err);
@@ -379,4 +391,8 @@ pub fn report(io: std.Io, message: []const u8) void {
     std.Io.File.stderr().writeStreamingAll(io, "foo: ") catch return;
     std.Io.File.stderr().writeStreamingAll(io, message) catch return;
     std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
+}
+
+test {
+    _ = runtime;
 }
