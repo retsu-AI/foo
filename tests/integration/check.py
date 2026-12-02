@@ -855,6 +855,7 @@ class Production(unittest.TestCase):
         start = peer.mark()
         peer.send("hello\r")
         peer.expect("Reply to hello", start=start)
+        peer.expect("Completed  local/fixture", start=start)
         self.assertEqual(self.provider_requests()[-1].get("tools", []), [])
         start = peer.mark()
         peer.send("/mcp enable pipe\r")
@@ -961,6 +962,8 @@ class Production(unittest.TestCase):
         start = peer.mark()
         peer.send("hello\r")
         peer.expect("Reply to hello", start=start)
+        # Wait for the run to end, or the next /reload is refused as busy.
+        peer.expect("Completed  local/fixture", start=start)
         self.config(session={"directory": str(journal)})
         start = peer.mark()
         peer.send("/reload\r")
