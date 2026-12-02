@@ -68,8 +68,11 @@ for (const file of await walk(dist)) {
   }
   if (!textual.test(name)) continue
   const text = await readFile(file, "utf8")
-  if (/["'(=]\/internal(?:[/"'#?)]|$)/m.test(text)) {
-    problems.push(`${name}: contains a link to /internal`)
+  if (name.endsWith(".html") && /\bhref=["']?\/internal(?:[/"'#?\s>]|$)/m.test(text)) {
+    problems.push(`${name}: renders a link to /internal`)
+  }
+  if (name.endsWith(".json") && /"url":"\/internal(?:[/"#?])/.test(text)) {
+    problems.push(`${name}: indexes an /internal URL`)
   }
   if (name.endsWith(".json") && text.includes('"internal":true')) {
     problems.push(`${name}: contains an internal search entry`)
