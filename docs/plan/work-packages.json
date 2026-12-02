@@ -1001,7 +1001,7 @@
         "Reasoning field documented in src/config/README.md and src/providers/README.md.",
         "Swarm verdict at the exact head SHA, base and head SHAs recorded."
       ],
-      "status": "in_progress",
+      "status": "complete",
       "linear": {
         "id": "ENG-1589",
         "uuid": "bce529ba-d349-4d2f-8d24-66287dbbf7bc",
