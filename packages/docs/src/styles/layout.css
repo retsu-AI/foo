@@ -972,6 +972,35 @@
   }
 }
 
+@property --fade-l {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-r {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes tabs-fade {
+  0% {
+    --fade-l: 0px;
+    --fade-r: 2.5rem;
+  }
+  12% {
+    --fade-l: 2.5rem;
+  }
+  88% {
+    --fade-r: 2.5rem;
+  }
+  100% {
+    --fade-l: 2.5rem;
+    --fade-r: 0px;
+  }
+}
+
 @media (max-width: 52rem) {
   .masthead {
     flex-wrap: wrap;
@@ -984,6 +1013,7 @@
   .menu-toggle {
     display: flex;
     order: 1;
+    margin-bottom: 0.6rem;
   }
 
   .menu-toggle ~ .masthead-tools {
@@ -995,6 +1025,8 @@
   }
 
   .tabs {
+    --fade-l: 0px;
+    --fade-r: 2.5rem;
     order: 3;
     flex-basis: calc(100% + 2 * var(--gutter));
     margin: 0 calc(-1 * var(--gutter));
@@ -1002,6 +1034,26 @@
     overflow-x: auto;
     border-top: 1px solid var(--line);
     scrollbar-width: none;
+    mask-image:
+      linear-gradient(#000 0 0),
+      linear-gradient(
+        to right,
+        transparent,
+        #000 var(--fade-l),
+        #000 calc(100% - var(--fade-r)),
+        transparent
+      );
+    mask-size:
+      100% 1px,
+      100% 100%;
+    mask-repeat: no-repeat;
+  }
+
+  @supports (animation-timeline: scroll()) {
+    .tabs {
+      animation: tabs-fade linear both;
+      animation-timeline: scroll(self inline);
+    }
   }
 
   .tab {
