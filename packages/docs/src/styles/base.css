@@ -35,6 +35,7 @@
   --step-2: 1.5rem;
   --step-3: 2.375rem;
   --step-4: clamp(2.75rem, 6vw, 4.25rem);
+  --step-5: clamp(3rem, 8.5vw, 6.5rem);
 
   --space-1: 0.25rem;
   --space-2: 0.5rem;

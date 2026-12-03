@@ -307,6 +307,46 @@ const startHere: ReadonlyArray<readonly [label: string, path: string]> = [
   ["Desktop: the first job", "/desktop/design/the-first-job"],
 ]
 
+const artefacts: { readonly [S in Surface]?: ReadonlyArray<string> } = {
+  cli: [
+    "foo run --prompt 'Summarize the input'",
+    "foo run --resume --prompt 'Continue'",
+    "foo rpc --config profile.json",
+    "foo acp",
+  ],
+  tui: ["/model anthropic/claude-sonnet-5-5"],
+  shared: ["foo auth login anthropic"],
+}
+
+const SurfaceLink = (h: H, surface: Surface) => {
+  const info = surfaces[surface]
+  const count = registry.docsFor(surface).length
+  const artefact = artefacts[surface]
+  return h.li
+    .key(surface)
+    .class("surface")
+    .attr("data-status", info.status)
+    .children(
+      h.a
+        .attr("href", AppRoute.Surface.href({ params: { surface } }))
+        .children(
+          h.span
+            .class("surface-head")
+            .children(
+              h.span.class("surface-label").children(info.label),
+              info.status !== "available" &&
+                h.span.class("status").attr("data-status", info.status).children(info.status),
+            ),
+          h.span.class("surface-purpose").children(info.purpose),
+          artefact !== undefined &&
+            h.span
+              .class("surface-artefact")
+              .children(artefact.map((line) => h.code.key(line).children(line))),
+          h.span.class("surface-count").children(`${count} ${count === 1 ? "page" : "pages"} →`),
+        ),
+    )
+}
+
 const HomePage = (h: H, initialQuery: string | null) =>
   h.div.class("home").children(
     h.section
@@ -322,46 +362,25 @@ const HomePage = (h: H, initialQuery: string | null) =>
         Palette(h, { key: "home", props: { initialQuery } }),
       ),
     h.section
-      .class("harness")
-      .attr("aria-labelledby", "harness-title")
+      .class("surfaces")
+      .attr("aria-labelledby", "surfaces-title")
       .children(
-        h.h2.class("rule-label").id("harness-title").children("Surfaces"),
-        h.div.class("harness-map").children(
-          h.div
-            .class("harness-core")
-            .attr("aria-hidden", "true")
-            .children(
-              h.span.class("core-label").children("core"),
-              h.span.class("core-name").children("foo"),
-              h.span.class("core-detail").children("zig-out/bin/foo"),
-            ),
-          h.ol.class("lanes").children(
-            surfaceOrder.map((surface) =>
-              h.li
-                .key(surface)
-                .class("lane")
-                .attr("data-surface", surface)
-                .attr("data-status", surfaces[surface].status)
-                .children(
-                  h.a
-                    .attr("href", AppRoute.Surface.href({ params: { surface } }))
-                    .children(
-                      h.span.class("lane-label").children(surfaces[surface].label),
-                      h.span
-                        .class("status")
-                        .attr("data-status", surfaces[surface].status)
-                        .children(surfaces[surface].status),
-                      h.span.class("lane-purpose").children(surfaces[surface].purpose),
-                      h.span
-                        .class("lane-count")
-                        .children(
-                          `${registry.docsFor(surface).length} ${registry.docsFor(surface).length === 1 ? "page" : "pages"}`,
-                        ),
-                    ),
-                ),
-            ),
+        h.h2.class("rule-label").id("surfaces-title").children("Available now"),
+        h.ol
+          .class("surfaces-now")
+          .children(
+            surfaceOrder
+              .filter((surface) => surfaces[surface].status === "available")
+              .map((surface) => SurfaceLink(h, surface)),
           ),
-        ),
+        h.h3.class("rule-label surfaces-next-title").children("In design and planned"),
+        h.ol
+          .class("surfaces-next")
+          .children(
+            surfaceOrder
+              .filter((surface) => surfaces[surface].status !== "available")
+              .map((surface) => SurfaceLink(h, surface)),
+          ),
       ),
     h.section
       .class("start-here")
