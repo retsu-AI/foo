@@ -19,6 +19,15 @@ const Copy = Command.make("Code/Copy", { args: { text: Schema.String } }, ({ tex
   ),
 )
 
+const eventKind = (language: string): string =>
+  /^(sh|bash|zsh|shell|console)$/.test(language)
+    ? "exec"
+    : /^(json|jsonl|jsonc|toml|yaml|yml)$/.test(language)
+      ? "data"
+      : language === "text"
+        ? "output"
+        : "source"
+
 const CodeBlock = Html.component({
   name: "CodeBlock",
   props: Schema.Struct({ language: Schema.String, value: Schema.String }),
@@ -36,8 +45,10 @@ const CodeBlock = Html.component({
     h.figure
       .class("code")
       .attr("data-language", h.props.language)
+      .attr("data-kind", eventKind(h.props.language))
       .children(
         h.figcaption.class("code-bar").children(
+          h.span.class("code-kind").children(eventKind(h.props.language)),
           h.span.class("code-language").children(h.props.language),
           h.button
             .class("code-copy")
@@ -79,7 +90,7 @@ export const Prose = <Msg>(
                 .class("anchor")
                 .attr("href", `#${id}`)
                 .attr("aria-label", "Link to this section")
-                .children("§"),
+                .children("#"),
             )
         },
         Link: (h, link, content) => {
