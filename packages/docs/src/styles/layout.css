@@ -2,8 +2,6 @@
   min-height: 100vh;
 }
 
-/* Masthead */
-
 .masthead {
   position: sticky;
   top: 0;
@@ -180,8 +178,6 @@
   white-space: nowrap;
 }
 
-/* Page grid */
-
 .layout {
   display: grid;
   grid-template-columns: 15rem minmax(0, calc(var(--measure) + 2rem)) 13.5rem;
@@ -343,8 +339,6 @@
   font-weight: 600;
 }
 
-/* Page */
-
 .page {
   min-width: 0;
   padding: var(--space-6) 0 5rem;
@@ -396,8 +390,6 @@
   text-wrap: pretty;
 }
 
-/* Outline */
-
 .outline {
   padding: var(--space-6) 0 var(--space-7);
   font-size: var(--step--1);
@@ -418,8 +410,6 @@
 .outline li a:hover::before {
   background: var(--text-faint);
 }
-
-/* Footer and pager */
 
 .page-foot {
   max-width: var(--measure);
@@ -479,8 +469,6 @@
 .source code {
   color: var(--text-soft);
 }
-
-/* Surface and internal indexes, drawn as a trace of pages */
 
 .index-group h2 {
   margin: var(--space-6) 0 var(--space-2);
@@ -560,8 +548,6 @@
   font-size: var(--step--1);
   color: var(--text-faint);
 }
-
-/* Home */
 
 .home {
   max-width: 72rem;
@@ -653,8 +639,6 @@ main:has(> .home) {
   flex: 1;
   border-top: 1px solid var(--line);
 }
-
-/* Surfaces: what ships now is large, what is coming is quiet. */
 
 .surfaces-now {
   display: grid;
@@ -924,8 +908,6 @@ main:has(> .home) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* Internal: dev-only pages carry an orange caution band. */
 
 .shell-internal .masthead {
   border-bottom-color: var(--caution);
