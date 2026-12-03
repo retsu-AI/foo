@@ -326,6 +326,11 @@
 }
 
 .status[data-status="available"] {
+  color: var(--text-soft);
+  font-weight: 500;
+}
+
+.home .status[data-status="available"] {
   color: var(--text);
   font-weight: 600;
 }
@@ -752,7 +757,7 @@ main:has(> .home) {
 
 .surfaces-now .surface:first-child .surface-artefact {
   flex: 1;
-  align-content: center;
+  align-content: start;
   margin-top: var(--space-3);
   gap: 0.5rem;
   padding: 1rem 1.1rem;

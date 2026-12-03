@@ -310,7 +310,7 @@ const startHere: ReadonlyArray<readonly [label: string, path: string]> = [
 const artefacts: { readonly [S in Surface]?: ReadonlyArray<string> } = {
   cli: [
     "foo run --prompt 'Summarize the input'",
-    "foo run --resume --prompt 'Continue'",
+    "foo models",
     "foo rpc --config profile.json",
     "foo acp",
   ],
