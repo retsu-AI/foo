@@ -28,8 +28,6 @@ const AppMessage = UiSchema.TaggedEnum({
   ToggledMenu: {},
 })
 
-const numeral = (n: number) => String(n).padStart(2, "0")
-
 type H = Html.H<typeof AppMessage.Type>
 
 const internalByPath = new Map(internal.docs.map((doc) => [doc.path, doc]))
@@ -52,13 +50,31 @@ const resolveInternalLink = (doc: InternalDoc) => (url: string) => {
   return `${repo}/${path}${suffix}`
 }
 
+const TraceMark = (h: H) =>
+  h.svg
+    .class("brand-glyph")
+    .attrs({ viewBox: "0 0 20 20", fill: "none", "aria-hidden": "true" })
+    .children(
+      h.path.attrs({
+        d: "M6 2v16",
+        stroke: "currentColor",
+        "stroke-width": "1.5",
+        opacity: "0.45",
+      }),
+      h.path.attrs({ d: "M6 10h6", stroke: "currentColor", "stroke-width": "1.5" }),
+      h.circle.attrs({ cx: "6", cy: "4.5", r: "2", fill: "currentColor", opacity: "0.45" }),
+      h.circle.attrs({ cx: "6", cy: "15.5", r: "2", fill: "currentColor", opacity: "0.45" }),
+      h.circle.class("brand-node").attrs({ cx: "14.5", cy: "10", r: "3" }),
+    )
+
 const Brand = (h: H) =>
   h.a
     .class("brand")
     .attr("href", AppRoute.Home.href())
     .children(
+      TraceMark(h),
       h.span.class("brand-mark").children("foo"),
-      h.span.class("brand-sub").children("field manual"),
+      h.span.class("brand-sub").children("docs"),
     )
 
 const SurfaceTabs = (h: H, current: Surface | "internal" | null) =>
@@ -187,14 +203,11 @@ const PageHead = (
     readonly kicker: ReadonlyArray<string>
     readonly title: string
     readonly summary?: string
-    readonly numeral?: string
   },
 ) =>
   h.header
     .class("page-head")
     .children(
-      options.numeral !== undefined &&
-        h.span.class("page-numeral").attr("aria-hidden", "true").children(options.numeral),
       h.p
         .class("kicker")
         .children(options.kicker.map((part, i) => h.span.key(`${i}`).children(part))),
@@ -221,16 +234,14 @@ const Pager = (h: H, doc: Doc) => {
     )
 }
 
-const DocPage = (h: H, doc: Doc) => {
-  const siblings = registry.docsFor(doc.surface)
-  return h.div
+const DocPage = (h: H, doc: Doc) =>
+  h.div
     .class("layout")
     .attr("data-surface", doc.surface)
     .children(
       SurfaceNav(h, doc.surface, doc.path),
       h.article.class("page").children(
         PageHead(h, {
-          numeral: numeral(siblings.indexOf(doc) + 1),
           kicker: [surfaces[doc.surface].label, sections[doc.section]],
           title: doc.title,
           summary: doc.summary,
@@ -242,11 +253,9 @@ const DocPage = (h: H, doc: Doc) => {
       ),
       Outline(h, outline(doc.document)),
     )
-}
 
 const SurfacePage = (h: H, surface: Surface) => {
   const info = surfaces[surface]
-  let count = 0
   return h.div
     .class("layout")
     .attr("data-surface", surface)
@@ -254,7 +263,6 @@ const SurfacePage = (h: H, surface: Surface) => {
       SurfaceNav(h, surface, ""),
       h.article.class("page").children(
         PageHead(h, {
-          numeral: numeral(surfaceOrder.indexOf(surface) + 1),
           kicker: ["Surface", info.status],
           title: info.label,
           summary: info.purpose,
@@ -268,22 +276,22 @@ const SurfacePage = (h: H, surface: Surface) => {
               .class("index-group")
               .children(
                 h.h2.id(section).children(sections[section]),
-                h.ol.class("index-list").children(
-                  pages.map((doc) => {
-                    count += 1
-                    return h.li
-                      .key(doc.path)
-                      .children(
-                        h.a
-                          .attr("href", doc.path)
-                          .children(
-                            h.span.class("index-num").children(numeral(count)),
-                            h.span.class("index-title").children(doc.title),
-                            h.span.class("index-summary").children(doc.summary),
-                          ),
-                      )
-                  }),
-                ),
+                h.ol
+                  .class("index-list")
+                  .children(
+                    pages.map((doc) =>
+                      h.li
+                        .key(doc.path)
+                        .children(
+                          h.a
+                            .attr("href", doc.path)
+                            .children(
+                              h.span.class("index-title").children(doc.title),
+                              h.span.class("index-summary").children(doc.summary),
+                            ),
+                        ),
+                    ),
+                  ),
               )
           )
         }),
@@ -299,53 +307,101 @@ const startHere: ReadonlyArray<readonly [label: string, path: string]> = [
   ["Desktop: the first job", "/desktop/design/the-first-job"],
 ]
 
+const artefacts: { readonly [S in Surface]?: ReadonlyArray<string> } = {
+  cli: [
+    "foo run --prompt 'Summarize the input'",
+    "foo models",
+    "foo rpc --config profile.json",
+    "foo acp",
+  ],
+  tui: ["/model anthropic/claude-sonnet-5-5"],
+  shared: ["foo auth login anthropic"],
+}
+
+const SurfaceLink = (h: H, surface: Surface) => {
+  const info = surfaces[surface]
+  const count = registry.docsFor(surface).length
+  const artefact = artefacts[surface]
+  return h.li
+    .key(surface)
+    .class("surface")
+    .attr("data-status", info.status)
+    .children(
+      h.a
+        .attr("href", AppRoute.Surface.href({ params: { surface } }))
+        .children(
+          h.span
+            .class("surface-head")
+            .children(
+              h.span.class("surface-label").children(info.label),
+              info.status !== "available" &&
+                h.span.class("status").attr("data-status", info.status).children(info.status),
+            ),
+          h.span.class("surface-purpose").children(info.purpose),
+          artefact !== undefined &&
+            h.span
+              .class("surface-artefact")
+              .children(artefact.map((line) => h.code.key(line).children(line))),
+          h.span.class("surface-count").children(`${count} ${count === 1 ? "page" : "pages"} →`),
+        ),
+    )
+}
+
 const HomePage = (h: H, initialQuery: string | null) =>
   h.div.class("home").children(
     h.section
       .class("home-search")
       .children(
-        h.p.class("kicker").children(h.span("foo"), h.span("Configurable agent harness")),
-        h.h1("Manual"),
+        h.p.class("kicker").children(h.span("foo"), h.span("configurable agent harness")),
+        h.h1("One harness, every surface."),
+        h.p
+          .class("home-lead")
+          .children(
+            "foo is one Zig binary: a one-shot runner, an interactive TUI, a JSONL process interface, and an ACP agent. Desktop, Mobile, and Web are clients of the same host.",
+          ),
         Palette(h, { key: "home", props: { initialQuery } }),
       ),
     h.section
-      .class("switchboard")
-      .attr("aria-label", "Surfaces")
+      .class("surfaces")
+      .attr("aria-labelledby", "surfaces-title")
       .children(
-        h.h2.class("rule-label").children("Surfaces"),
-        h.ol(
-          surfaceOrder.map((surface, i) =>
-            h.li
-              .key(surface)
-              .attr("data-surface", surface)
-              .children(
-                h.a
-                  .attr("href", AppRoute.Surface.href({ params: { surface } }))
-                  .children(
-                    h.span.class("switch-num").children(numeral(i + 1)),
-                    h.span.class("switch-label").children(surfaces[surface].label),
-                    h.span
-                      .class("status")
-                      .attr("data-status", surfaces[surface].status)
-                      .children(surfaces[surface].status),
-                    h.span.class("switch-purpose").children(surfaces[surface].purpose),
-                    h.span
-                      .class("switch-count")
-                      .children(`${registry.docsFor(surface).length} pp.`),
-                  ),
-              ),
+        h.h2.class("rule-label").id("surfaces-title").children("Available now"),
+        h.ol
+          .class("surfaces-now")
+          .children(
+            surfaceOrder
+              .filter((surface) => surfaces[surface].status === "available")
+              .map((surface) => SurfaceLink(h, surface)),
           ),
-        ),
+        h.h3.class("rule-label surfaces-next-title").children("In design and planned"),
+        h.ol
+          .class("surfaces-next")
+          .children(
+            surfaceOrder
+              .filter((surface) => surfaces[surface].status !== "available")
+              .map((surface) => SurfaceLink(h, surface)),
+          ),
       ),
     h.section
       .class("start-here")
+      .attr("aria-labelledby", "start-title")
       .children(
-        h.h2.class("rule-label").children("Start here"),
+        h.h2.class("rule-label").id("start-title").children("Start here"),
         h.ol(
           startHere
             .filter(([, path]) => registry.find(path) !== undefined)
             .map(([label, path]) =>
-              h.li.key(path).children(h.a.attr("href", path).children(label)),
+              h.li
+                .key(path)
+                .attr("data-surface", path.split("/")[1])
+                .children(
+                  h.a
+                    .attr("href", path)
+                    .children(
+                      h.span.class("start-label").children(label),
+                      h.span.class("start-path").children(path),
+                    ),
+                ),
             ),
         ),
       ),
@@ -363,14 +419,13 @@ const InternalIndex = (h: H) =>
       h.ol
         .class("index-list")
         .children(
-          internal.docs.map((doc, i) =>
+          internal.docs.map((doc) =>
             h.li
               .key(doc.path)
               .children(
                 h.a
                   .attr("href", doc.path)
                   .children(
-                    h.span.class("index-num").children(numeral(i + 1)),
                     h.span.class("index-title").children(doc.title),
                     h.span.class("index-summary").children(doc.source),
                   ),
@@ -410,14 +465,14 @@ const NotFound = (h: H, path: string) =>
       h.article
         .class("page")
         .children(
-          PageHead(h, { numeral: "404", kicker: ["Not found"], title: "No page at this address" }),
+          PageHead(h, { kicker: ["exit 404", "Not found"], title: "No page at this address" }),
           h.p(h.code(path), " is not in the manual. Press ", h.kbd("/"), " to search."),
         ),
     )
 
 const titleOf = (route: AppRoute): string =>
   AppRoute.match(route, {
-    Home: () => "Manual",
+    Home: () => "Docs",
     Surface: ({ params }) => surfaces[params.surface].label,
     Doc: (route) => registry.find(AppRoute.printPath(route))?.title ?? "Not found",
     Internal: () => "Internal",
@@ -453,7 +508,7 @@ export const App = Html.component({
   head: ({ model }) => {
     const surface = currentSurface(model.route)
     return [
-      Head.title(`${titleOf(model.route)} · foo manual`),
+      Head.title(`${titleOf(model.route)} · foo docs`),
       HtmlHead.meta({ name: "color-scheme", content: "light dark" }),
       ...(surface === null ? [] : [HtmlHead.bodyData("data-surface", surface)]),
     ]

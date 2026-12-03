@@ -80,6 +80,21 @@ class Go extends Command.Service<Go>()("Palette/Go", { args: { href: Schema.Stri
   )
 }
 
+const SearchIcon = <M>(h: Html.H<M>) =>
+  h.svg
+    .class("search-icon")
+    .attrs({
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.6",
+      "aria-hidden": "true",
+    })
+    .children(
+      h.circle.attrs({ cx: "7", cy: "7", r: "4.75" }),
+      h.path.attr("d", "m10.5 10.5 3.5 3.5"),
+    )
+
 const OpenOnLoad = Mount.make("Palette/OpenOnLoad", {}, () => Effect.void)
 
 export const Palette = Html.component({
@@ -162,7 +177,11 @@ export const Palette = Html.component({
           .attr("type", "button")
           .attr("aria-haspopup", "dialog")
           .on("click", PaletteMessage.Opened({ query: model.query }))
-          .children(h.span.class("search-trigger-label").children("Search the manual"), h.kbd("/")),
+          .children(
+            SearchIcon(h),
+            h.span.class("search-trigger-label").children("Search docs"),
+            h.kbd("/"),
+          ),
         h.dialog
           .class("palette")
           .attr("aria-label", "Search")
@@ -184,7 +203,10 @@ export const Palette = Html.component({
               .on("click", () => undefined)
               .children(
                 h.div.class("palette-head").children(
-                  h.span.class("palette-prompt").attr("aria-hidden", "true").children("?"),
+                  h.span
+                    .class("palette-prompt")
+                    .attr("aria-hidden", "true")
+                    .children(SearchIcon(h)),
                   h.input
                     .ref(Field)
                     .attrs({
