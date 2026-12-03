@@ -29,7 +29,7 @@
 
 .prose ul > li::marker {
   content: "•  ";
-  color: var(--edge, var(--text-faint));
+  color: var(--text-faint);
 }
 
 .prose ol > li::marker {
@@ -62,7 +62,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  border: 1.5px solid var(--edge, var(--line-strong));
+  border: 1.5px solid var(--line-strong);
 }
 
 .prose h3 {
@@ -97,8 +97,8 @@
 }
 
 .prose :is(h2, h3):target::before {
-  background: var(--edge, var(--signal));
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--edge, var(--signal)) 25%, transparent);
+  background: var(--signal);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--signal) 25%, transparent);
 }
 
 .prose strong {
@@ -107,12 +107,12 @@
 
 .prose a {
   color: var(--text);
-  text-decoration-color: color-mix(in srgb, var(--edge, var(--signal)) 60%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--signal) 60%, transparent);
   text-decoration-thickness: 1.5px;
 }
 
 .prose a:hover {
-  color: var(--edge, var(--signal));
+  color: var(--signal);
 }
 
 .prose a.external::after {
@@ -154,7 +154,7 @@
    kind, then the payload. */
 
 .code {
-  --kind: var(--edge, var(--signal));
+  --kind: var(--signal);
   position: relative;
   margin: 1.5rem 0;
   border: 1px solid var(--line);
@@ -299,7 +299,7 @@
   border-color: transparent;
   background: none;
   padding: 0;
-  color: var(--edge, var(--signal));
+  color: var(--signal);
   font-weight: 500;
 }
 
@@ -329,8 +329,8 @@ li.task::marker {
 }
 
 li.task[data-done="true"] .task-box {
-  border-color: var(--edge-mobile);
-  background: var(--edge-mobile);
+  border-color: var(--signal);
+  background: var(--signal);
 }
 
 li.task[data-done="true"] > :not(.task-box) {
@@ -352,7 +352,7 @@ li.task[data-done="true"] > :not(.task-box) {
 }
 
 .callout[data-tone="warning"] {
-  --tone: var(--edge-shared);
+  --tone: var(--caution);
 }
 
 .prose .callout-label,
@@ -361,7 +361,7 @@ li.task[data-done="true"] > :not(.task-box) {
   align-items: center;
   gap: 0.45rem;
   margin: 0 0 0.3rem;
-  color: var(--tone, var(--edge-internal));
+  color: var(--tone);
   font-family: var(--mono);
   font-size: var(--step--2);
   font-weight: 600;

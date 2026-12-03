@@ -21,13 +21,7 @@
   --shadow-color: light-dark(rgb(15 20 30 / 0.22), rgb(0 0 0 / 0.7));
   --shadow: 0 1px 0 var(--line), 0 28px 70px -24px var(--shadow-color);
 
-  --edge-cli: light-dark(#0a7590, #5fdcf5);
-  --edge-tui: light-dark(#6a45d6, #b49dff);
-  --edge-shared: light-dark(#9a5800, #ffbf5e);
-  --edge-desktop: light-dark(#bf2f4b, #ff7f96);
-  --edge-mobile: light-dark(#17784b, #6be0a2);
-  --edge-web: light-dark(#2f5ccc, #85adff);
-  --edge-internal: light-dark(#b0480a, #ff9a4d);
+  --caution: light-dark(#b0480a, #ff9a4d);
 
   --sans: "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif;
   --mono:
@@ -71,28 +65,6 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-}
-
-[data-surface="cli"] {
-  --edge: var(--edge-cli);
-}
-[data-surface="tui"] {
-  --edge: var(--edge-tui);
-}
-[data-surface="desktop"] {
-  --edge: var(--edge-desktop);
-}
-[data-surface="mobile"] {
-  --edge: var(--edge-mobile);
-}
-[data-surface="web"] {
-  --edge: var(--edge-web);
-}
-[data-surface="shared"] {
-  --edge: var(--edge-shared);
-}
-[data-surface="internal"] {
-  --edge: var(--edge-internal);
 }
 
 *,

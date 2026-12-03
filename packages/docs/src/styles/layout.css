@@ -38,7 +38,7 @@
 }
 
 .brand-node {
-  fill: var(--edge, var(--signal));
+  fill: var(--signal);
   transition: fill var(--slow) var(--ease);
 }
 
@@ -81,18 +81,6 @@
   text-decoration: none;
 }
 
-.tab::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  border: 1px solid var(--edge);
-  opacity: 0.8;
-  transition:
-    background var(--fast) var(--ease),
-    box-shadow var(--fast) var(--ease);
-}
-
 .tab::after {
   content: "";
   position: absolute;
@@ -108,26 +96,21 @@
   color: var(--text);
 }
 
-.tab:hover::before {
-  background: var(--edge);
-}
-
 .tab[aria-current="page"] {
   color: var(--text);
 }
 
-.tab[aria-current="page"]::before {
-  background: var(--edge);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--edge) 22%, transparent);
-}
-
 .tab[aria-current="page"]::after {
-  background: var(--edge);
+  background: var(--signal);
 }
 
 .tab-internal {
-  --edge: var(--edge-internal);
+  color: var(--caution);
   margin-left: 0.5rem;
+}
+
+.tab-internal[aria-current="page"]::after {
+  background: var(--caution);
 }
 
 .tabs li:has(.tab-internal) {
@@ -187,10 +170,10 @@
   align-self: center;
   margin: 0;
   padding: 0.15rem 0.55rem;
-  border: 1px solid var(--edge-internal);
+  border: 1px solid var(--caution);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--edge-internal) 12%, transparent);
-  color: var(--edge-internal);
+  background: color-mix(in srgb, var(--caution) 12%, transparent);
+  color: var(--caution);
   font-family: var(--mono);
   font-size: var(--step--2);
   font-weight: 600;
@@ -248,15 +231,6 @@
   font-size: var(--step-0);
 }
 
-.sidenav-root a::before {
-  content: "";
-  width: 0.7rem;
-  height: 0.7rem;
-  border-radius: 3px;
-  background: var(--edge);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--edge) 55%, transparent);
-}
-
 .sidenav-group + .sidenav-group {
   margin-top: var(--space-5);
 }
@@ -273,7 +247,7 @@
 
 .sidenav-group h2::before {
   content: "▸ ";
-  color: var(--edge);
+  color: var(--text-faint);
 }
 
 .sidenav ol,
@@ -331,59 +305,42 @@
 
 .sidenav li a:hover::before,
 .outline li a:hover::before {
-  border-color: var(--edge);
+  border-color: var(--text-faint);
 }
 
 .sidenav li a[aria-current="page"] {
   color: var(--text);
   font-weight: 600;
-  background: color-mix(in srgb, var(--edge) 10%, transparent);
+  background: var(--bg-hover);
 }
 
 .sidenav li a[aria-current="page"]::before {
-  border-color: var(--edge);
-  background: var(--edge);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--edge) 22%, transparent);
+  border-color: var(--signal);
+  background: var(--signal);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 22%, transparent);
 }
 
 .status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35em;
   font-family: var(--mono);
   font-size: var(--step--2);
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text-faint);
+  letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
-.status::before {
-  content: "";
-  width: 0.5em;
-  height: 0.5em;
-  border-radius: 50%;
-  border: 1px solid currentColor;
-}
-
 .status[data-status="available"] {
-  color: var(--edge-mobile);
-}
-
-.status[data-status="available"]::before {
-  background: currentColor;
-  box-shadow: 0 0 6px currentColor;
+  color: var(--text);
+  font-weight: 600;
 }
 
 .status[data-status="in design"] {
-  color: var(--edge-shared);
-}
-
-.status[data-status="in design"]::before {
-  background: linear-gradient(to right, currentColor 50%, transparent 50%);
+  color: var(--text-soft);
 }
 
 .status[data-status="internal"] {
-  color: var(--edge-internal);
+  color: var(--caution);
+  font-weight: 600;
 }
 
 /* Page */
@@ -412,7 +369,7 @@
 }
 
 .kicker span:first-child {
-  color: var(--edge, var(--signal));
+  color: var(--signal);
   font-weight: 600;
 }
 
@@ -459,7 +416,7 @@
 }
 
 .outline li a:hover::before {
-  background: var(--edge);
+  background: var(--text-faint);
 }
 
 /* Footer and pager */
@@ -488,7 +445,7 @@
 }
 
 .pager a:hover {
-  border-color: var(--edge, var(--signal));
+  border-color: var(--signal);
   color: var(--text);
 }
 
@@ -535,7 +492,7 @@
 
 .index-group h2::before {
   content: "▸ ";
-  color: var(--edge);
+  color: var(--text-faint);
 }
 
 .index-list {
@@ -573,7 +530,7 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  border: 1.5px solid var(--edge, var(--line-strong));
+  border: 1.5px solid var(--line-strong);
   background: var(--bg);
 }
 
@@ -583,7 +540,7 @@
 }
 
 .index-list a:hover::before {
-  background: var(--edge, var(--signal));
+  background: var(--signal);
 }
 
 .index-title {
@@ -755,7 +712,7 @@
   left: 0;
   width: 2.25rem;
   height: 1px;
-  background: color-mix(in srgb, var(--edge) 70%, var(--line-strong));
+  background: var(--line-strong);
 }
 
 .lane[data-status="planned"]::before {
@@ -771,13 +728,12 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--edge);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--edge) 60%, transparent);
+  background: var(--signal);
 }
 
 .lane[data-status="planned"]::after {
   background: var(--bg);
-  border: 1.5px solid var(--edge);
+  border: 1.5px solid var(--line-strong);
   box-shadow: none;
 }
 
@@ -789,7 +745,7 @@
   margin: 0.2rem 0;
   padding: 0.85rem var(--space-4) 0.85rem var(--space-5);
   border: 1px solid var(--line);
-  border-left: 2px solid var(--edge);
+  border-left: 2px solid var(--line-strong);
   border-radius: 0 var(--radius-2) var(--radius-2) 0;
   background: var(--bg-raised);
   text-decoration: none;
@@ -800,8 +756,8 @@
 }
 
 .lane a:hover {
-  border-color: var(--edge);
-  background: color-mix(in srgb, var(--edge) 7%, var(--bg-raised));
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
   color: var(--text);
   transform: translateX(3px);
 }
@@ -849,7 +805,7 @@
 .start-here a::before {
   grid-row: span 2;
   content: "→";
-  color: var(--edge, var(--signal));
+  color: var(--signal);
   font-family: var(--mono);
 }
 
@@ -869,22 +825,22 @@
 
 /* Internal: dev-only pages carry an orange caution band. */
 
-.shell-internal {
-  --edge: var(--edge-internal);
-}
-
 .shell-internal .masthead {
-  border-bottom-color: var(--edge-internal);
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--edge-internal) 35%, transparent);
+  border-bottom-color: var(--caution);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--caution) 35%, transparent);
 }
 
 .layout-internal .page {
   position: relative;
 }
 
+.layout-internal .kicker span:first-child {
+  color: var(--caution);
+}
+
 .layout-internal .page-head {
   border-bottom-style: dashed;
-  border-bottom-color: color-mix(in srgb, var(--edge-internal) 60%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--caution) 60%, transparent);
 }
 
 .layout-internal .page-head h1 {
@@ -895,14 +851,14 @@
 }
 
 .layout-internal .sidenav ol::before {
-  background: repeating-linear-gradient(to bottom, var(--edge-internal) 0 4px, transparent 4px 8px);
+  background: repeating-linear-gradient(to bottom, var(--caution) 0 4px, transparent 4px 8px);
 }
 
 .problems {
   max-width: var(--measure);
   margin: 0 0 var(--space-6);
   padding: var(--space-3) var(--space-4);
-  border: 1px dashed var(--edge-internal);
+  border: 1px dashed var(--caution);
   border-radius: var(--radius-2);
   font-family: var(--mono);
   font-size: var(--step--1);

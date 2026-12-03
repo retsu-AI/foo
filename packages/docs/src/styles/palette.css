@@ -155,20 +155,9 @@
   position: relative;
   display: grid;
   gap: 0.1rem;
-  padding: 0.6rem 2.4rem 0.65rem 1.6rem;
+  padding: 0.6rem 2.4rem 0.65rem 0.95rem;
   border-radius: var(--radius-2);
   text-decoration: none;
-}
-
-.hit::before {
-  content: "";
-  position: absolute;
-  top: 0.95rem;
-  left: 0.65rem;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  border: 1.5px solid var(--edge, var(--line-strong));
 }
 
 .hit:hover {
@@ -181,10 +170,6 @@
   box-shadow: inset 2px 0 0 var(--signal);
 }
 
-.hit[aria-selected="true"]::before {
-  background: var(--edge, var(--signal));
-}
-
 .hit[aria-selected="true"]::after {
   content: "↵";
   position: absolute;
@@ -195,8 +180,8 @@
   font-size: var(--step--1);
 }
 
-.hit-internal {
-  --edge: var(--edge-internal);
+.hit-internal .hit-surface {
+  color: var(--caution);
 }
 
 .hit-path {
@@ -210,7 +195,7 @@
 }
 
 .hit-surface {
-  color: var(--edge);
+  color: var(--text-soft);
   font-weight: 600;
 }
 
