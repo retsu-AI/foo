@@ -767,6 +767,9 @@ main:has(> .home) {
 }
 
 .surfaces-now .surface:first-child .surface-artefact {
+  flex: 1;
+  align-content: center;
+  margin-top: var(--space-3);
   gap: 0.5rem;
   padding: 1rem 1.1rem;
   font-size: var(--step--1);
